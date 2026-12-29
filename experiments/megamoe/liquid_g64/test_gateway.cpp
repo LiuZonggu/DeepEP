@@ -17,13 +17,14 @@ int main(){
         auto expect=[&](unsigned r,uint64_t at,unsigned size,unsigned tag){
             assert(memory[r].at(at)==tag && memory[r].at(at+size-1)==tag);
         };
+        unsigned live[64][4]={};
         auto phase=[&](unsigned n){
             for(unsigned r=0;r<64;++r)for(unsigned v=0;v<(l.local(n)?16U:4U);++v){
                 unsigned p=l.peer(n,r,v);
                 if(l.local(n))assert(p/16==r/16);
                 else assert(p%16==r%16);
                 for(unsigned h=0;h<(n==2?4U:1U);++h){
-                    auto a=l.transfer(n,r,v,h,bs);
+                    auto a=l.transfer(n,r,v,h,bs,live[r][v%4]);
                     assert(a.src+a.len<=l.bytes && a.dst+a.len<=l.bytes);
                     for(auto it=memory[r].lower_bound(a.src);it!=memory[r].end() && it->first<a.src+a.len;++it){
                         bool fresh=memory[p].emplace(a.dst+it->first-a.src,it->second).second;
@@ -39,9 +40,29 @@ int main(){
             expect(e,l.inputs+slot*l.inputStride,l.packet(bs),source);
             mark(e,l.send+slot*l.returnStride,bs*(H+64),source*64+e);
         }
-        phase(2);phase(3);
-        for(unsigned source=0;source<64;++source)for(unsigned e=0;e<64;++e)
-            expect(source,l.returns+e*l.returnStride,bs*(H+64),source*64+e);
+        phase(2);
+        for(unsigned gw=0;gw<64;++gw){
+            memory[gw].erase(memory[gw].lower_bound(l.send),memory[gw].lower_bound(l.hostReturns));
+            for(unsigned h=0;h<4;++h){
+                unsigned source=h*16+gw%16;
+                // Mark every expert at the gateway after UDMA, then send variable-sized RoCE packets.
+                for(unsigned lane=0;lane<16;++lane)
+                    expect(gw,l.hostReturns+(h*16+lane)*l.returnStride,bs*(H+64),source*64+gw/16*16+lane);
+                unsigned rows=live[gw][h]=(gw*3+h)%(bs*K+1);
+                auto packet=l.send+h*l.packedStride;
+                mark(gw,packet,l.header,source*64+gw/16);
+                if(rows)mark(gw,packet+l.header,rows*(H+64),source*64+gw/16+4096);
+            }
+        }
+        phase(3);
+        for(unsigned source=0;source<64;++source)for(unsigned h=0;h<4;++h){
+            auto packet=l.returns+h*l.packedStride;
+            unsigned rows=live[h*16+source%16][source/16];
+            expect(source,packet,l.header,source*64+h);
+            if(rows)expect(source,packet+l.header,rows*(H+64),source*64+h+4096);
+            assert(memory[source].count(packet+l.header+rows*(H+64))==0 ||
+                   packet+l.header+rows*(H+64)==packet+l.packedStride);
+        }
         std::printf("EP64 BS%u: 4096 ordered source/expert pairs passed\n",bs);
     }
 }

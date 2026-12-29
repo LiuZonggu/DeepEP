@@ -21,7 +21,8 @@ struct Gateway {
             const unsigned peer=l.peer(phase,c.rank,v);
             auto* ub=reinterpret_cast<__ubuf__ uint8_t*>(1024);
             for(unsigned h=0;h<(phase==2?4U:1U);++h){
-                const auto part=l.transfer(phase,c.rank,v,h,c.bs);
+                const unsigned live=phase==3?ReadGmBypassDCache((__gm__ uint32_t*)(base+l.send+v*l.packedStride)+c.bs):0;
+                const auto part=l.transfer(phase,c.rank,v,h,c.bs,live);
                 if(v==me)copyBytes(base+part.dst,base+part.src,part.len);
                 else if(local)aclshmemx_udma_qp_put_nbi<uint8_t,PIPE_S,relaxed>(
                     base+part.dst,base+part.src,nullptr,part.len,peer,0);

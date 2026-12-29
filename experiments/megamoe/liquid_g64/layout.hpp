@@ -29,22 +29,23 @@ struct GatewayLayout {
     G64_HD static bool local(unsigned phase){return phase==1||phase==2;}
     G64_HD static unsigned sourceSlot(unsigned r){return r%16*4+r/16;}
     G64_HD static unsigned peer(unsigned phase,unsigned r,unsigned v){return local(phase)?r/16*16+v:v*16+r%16;}
-    G64_HD Transfer transfer(unsigned phase,unsigned r,unsigned v,unsigned h,unsigned bs) const {
+    G64_HD Transfer transfer(unsigned phase,unsigned r,unsigned v,unsigned h,unsigned bs,unsigned live) const {
         const unsigned me=local(phase)?r%16:r/16;
         if(phase==0)return {publish,hostInputs+me*inputStride,packet(bs)};
         if(phase==1)return {hostInputs,inputs+me*4*inputStride,4*inputStride};
         if(phase==2)return {send+(v*4+h)*returnStride,hostReturns+(h*16+me)*returnStride,bs*(H+64)};
-        return {hostReturns+v*16*returnStride,returns+me*16*returnStride,16*returnStride};
+        return {send+v*packedStride,returns+me*packedStride,header+live*(H+64)};
     }
     uint64_t flags,publish,hostInputs,inputs,send,hostReturns,returns,bytes;
-    uint32_t inputStride,returnStride;
+    uint32_t inputStride,returnStride,header,packedStride;
     G64_HD static uint32_t packet(uint32_t bs){return bs*(H+4+2*K*4);}
     G64_HD explicit GatewayLayout(Shape c){
         inputStride=align(packet(c.bs)); returnStride=align(c.bs*(H+64));
+        header=align((c.bs+1)*4);packedStride=align(header+K*c.bs*(H+64));
         flags=512;publish=flags+4*16*512;hostInputs=publish+inputStride;
         inputs=hostInputs+4*inputStride;send=inputs+64*inputStride;
         hostReturns=send+64*returnStride;returns=hostReturns+64*returnStride;
-        bytes=returns+64*returnStride;
+        bytes=returns+4*packedStride;
     }
 };
 #undef G64_HD

@@ -162,7 +162,41 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void combine(__gm__ uint64_t* peer
     }
     Simt::ThreadFence();
 }
-__simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void fold(GM_ADDR wire,unsigned stride,__gm__ int32_t* ids,
+// Directory entry = [exclusive row offset:16 | contributing local ranks:16].
+// Each gateway has the original TopK list, so this prefix needs no peer counts.
+__simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void returnDirectory(__gm__ int32_t* ids,
+    __gm__ uint32_t* dir,unsigned bs,unsigned host){
+    const unsigned t=Simt::GetThreadIdx<0>(),lane=t%32,warp=t/32;
+    __ubuf__ uint32_t totals[T/32];
+    unsigned carry=0;
+    for(unsigned first=0;first<bs;first+=T){
+        const unsigned tok=first+t;unsigned mask=0;
+        if(tok<bs)for(unsigned j=0;j<K;++j){
+            unsigned dst=unsigned(asc_ldcg(ids+tok*K+j))/E;
+            if(dst/16==host)mask|=1U<<(dst%16);
+        }
+        const unsigned n=Simt::Popc(mask);
+        unsigned scan=n;
+        for(unsigned step=1;step<32;step*=2){
+            unsigned prev=Simt::WarpShflUpSync(scan,step);
+            if(lane>=step)scan+=prev;
+        }
+        if(lane==31)totals[warp]=scan;
+        Simt::ThreadBarrier();
+        unsigned before=carry;
+        for(unsigned w=0;w<T/32;++w){
+            const unsigned subtotal=totals[w];
+            if(w<warp)before+=subtotal;
+            carry+=subtotal;
+        }
+        if(tok<bs)asc_stcg(dir+tok,((before+scan-n)<<16)|mask);
+        Simt::ThreadBarrier();
+    }
+    if(!t)asc_stcg(dir+bs,carry);
+    Simt::ThreadFence();
+}
+template<bool Network>
+__simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void fold(GM_ADDR wire,unsigned stride,unsigned header,__gm__ int32_t* ids,
     __gm__ bfloat16_t* y,__gm__ int32_t* sharedDot,__gm__ float* sharedSF,__gm__ float* channels,Shape c,unsigned v){
     unsigned tid=Simt::GetThreadIdx<0>();
     for(unsigned i=v*T+tid;i<c.bs*H;i+=2*c.cores*T){
@@ -172,7 +206,13 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void fold(GM_ADDR wire,unsigned st
         while(mask){
             const unsigned lo=uint32_t(mask),bits=lo?lo:uint32_t(mask>>32);
             const unsigned r=(lo?0:32)+Simt::Popc((bits&-bits)-1U);mask&=mask-1;
-            auto* p=wire+uint64_t(r)*stride+tok*(H+64);
+            GM_ADDR p;
+            if constexpr(Network){
+                auto* pkt=wire+(r/16)*stride;
+                unsigned entry=asc_ldcg((__gm__ uint32_t*)pkt+tok);
+                unsigned row=(entry>>16)+Simt::Popc(entry&((1U<<(r%16))-1));
+                p=pkt+header+row*(H+64);
+            }else p=wire+uint64_t(r)*stride+tok*(H+64);
             sum+=product(float(asc_ldcg((__gm__ int8_t*)p+col)),asc_ldcg((__gm__ float*)(p+H)));
         }
         sum+=bf((float(asc_ldcg(sharedDot+i))*channels[E*H+col])*sharedSF[tok]);
@@ -275,8 +315,26 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
 #ifdef __DAV_C310_VEC__
     Simt::VF_CALL<combine<Network>>(Simt::Dim3{T},peers,(__gm__ int32_t*)tmp,(__gm__ float*)(tmp+c.world*bytes),
         inv,dots,(__gm__ float*)(tmp+l.s2),(__gm__ float*)ch2,Network?gw.l.send:l.returns,gw.l.returnStride,c,v);
-    if constexpr(Network){gw.exchange(2,epoch);gw.exchange(3,epoch);}else rankBarrier(peers,c,v);
-    Simt::VF_CALL<fold>(Simt::Dim3{T},wire+(Network?gw.l.returns:l.returns),Network?gw.l.returnStride:c.capacity*(H+64),(__gm__ int32_t*)ids,(__gm__ bfloat16_t*)y,dots,(__gm__ float*)(tmp+l.s2),(__gm__ float*)ch2,c,v);
+    if constexpr(Network){
+        gw.exchange(2,epoch);
+        if(v<4){
+            const unsigned source=v*16+c.rank%16;
+            auto* dir=(__gm__ uint32_t*)(wire+gw.l.send+v*gw.l.packedStride);
+            Simt::VF_CALL<returnDirectory>(Simt::Dim3{T},(__gm__ int32_t*)tmp+source*c.bs*K,dir,c.bs,c.rank/16);
+        }
+        SyncAll<true>();
+        for(unsigned j=v;j<4*c.bs;j+=workers){
+            const unsigned h=j/c.bs,t=j%c.bs;
+            auto* pkt=wire+gw.l.send+h*gw.l.packedStride;
+            unsigned entry=ReadGmBypassDCache((__gm__ uint32_t*)pkt+t);
+            unsigned row=entry>>16,mask=entry&65535;
+            for(unsigned lane=0;mask;++lane,mask>>=1)if(mask&1)
+                copyBytes(pkt+gw.l.header+(row++)*(H+64),
+                    wire+gw.l.hostReturns+(h*16+lane)*gw.l.returnStride+t*(H+64),H+64);
+        }
+        gw.exchange(3,epoch);
+    }else rankBarrier(peers,c,v);
+    Simt::VF_CALL<fold<Network>>(Simt::Dim3{T},wire+(Network?gw.l.returns:l.returns),Network?gw.l.packedStride:c.capacity*(H+64),gw.l.header,(__gm__ int32_t*)ids,(__gm__ bfloat16_t*)y,dots,(__gm__ float*)(tmp+l.s2),(__gm__ float*)ch2,c,v);
 #endif
 #endif
 }

@@ -6,7 +6,7 @@
 |---|---:|---:|---:|---:|---:|
 | EP64 完整融合调用目标（µs） | 70 | 130 | 150 | 338 | 348 |
 
-小 BS（4、10）用独立模板，按专家扫描并直接建立逆映射；BS60、448、512 按源 token 切成 32 片，一次统计并保留每条命中的原始位置。常开专家 FC1 在小/大模板分别用 6/8 对核，与其余向量核发布输入重叠。EP64 输入由同号卡跨机交换，再在机内分发；回传先汇集到同号网关，保留各专家 rank 的 INT8 数据和 FP32 scale，没有在网关提前做跨 rank 加法。现版会传输固定槽位，包括未命中的空槽，实际网络耗时须在四机实测。
+小 BS（4、10）用独立模板，按专家扫描并直接建立逆映射；BS60、448、512 按源 token 切成 32 片，一次统计并保留每条命中的原始位置。常开专家 FC1 在小/大模板分别用 6/8 对核，与其余向量核发布输入重叠。EP64 输入由同号卡跨机交换，再在机内分发；回传先汇集到同号网关，保留各专家 rank 的 INT8 数据和 FP32 scale，没有在网关提前做跨 rank 加法。机内回传先写固定槽，跨机回传按实际命中的目的 rank 去重，每个 token 附一项含行偏移和 rank 位图的目录，仅发送有效 INT8 行和 FP32 scale。最坏每台源网关每个 token 有 8 条返回行，未命中的主机只需目录。实际耗时须在四机实测。
 
 参考：[DeepGEMM low-latency 调度](https://github.com/deepseek-ai/DeepGEMM-Ascend/blob/fd5d22d/deep_gemm/include/deep_gemm/mega_moe.hpp)；[EP64 case4 网关协议](https://github.com/yunxing520/DeepEP/blob/3871871bb7bbe06fe6acdc88157c7981ce1eacab/experiments/megamoe/EP64_PIPELINE.md)。两者没有替代本用例的 G64 权重解码或黄金数值顺序。
 
