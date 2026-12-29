@@ -1,5 +1,4 @@
-"""DeepGEMM clock protocol: independent HCCL mailbox, fresh offset per launch."""
-from contextlib import contextmanager
+"""DeepGEMM clock protocol: independent HCCL mailbox, one calibration, device deadlines per graph replay."""
 from typing import Optional, Sequence, Tuple
 
 kSamples = 64
@@ -47,11 +46,10 @@ def validate_release(reference_cycle: int, observed: Sequence[Sequence[int]]):
 
 
 class ClockAlign:
-    """All group ranks must call launch in the same order, on the operator stream."""
+    """Calibrate the rank clocks once, then schedule every call on the operator stream."""
 
-    def __init__(self, lib_path, lead_us=200000, cycles_per_us=0, group=None):
+    def __init__(self, lib_path, lead_us=200000, cycles_per_us=0, group=None, mailbox=0):
         import ctypes
-        import hashlib
         import os
         import torch
         import torch_npu
@@ -78,15 +76,20 @@ class ClockAlign:
         self._sleep.argtypes = [ctypes.c_uint64]*4
         for fn in (self._create, self._sample, self._sleep):
             fn.restype = ctypes.c_int32
-        with open(self.lib_path, "rb") as stream:
-            self.library_sha256 = hashlib.sha256(stream.read()).hexdigest()
-        process_group = c10d._get_default_group() if group is None else group
-        backend = process_group._get_backend(self.device)
-        name = backend.get_hccl_comm_name(self.rank)
-        pointers = (ctypes.c_uint64*self.world)()
-        self._checked(self._create(name.encode(), self.rank, self.world, pointers))
-        self.mailbox = int(pointers[self.rank])
-        self.peers = torch.tensor(list(pointers), dtype=torch.int64, device=self.device)
+        self.gateway=bool(mailbox)
+        if self.gateway:
+            self.mailbox=mailbox
+            self._gateway_sample=self.library.g64_gateway_sample
+            self._gateway_sample.argtypes=self._sample.argtypes
+            self._gateway_sample.restype=ctypes.c_int32
+        else:
+            process_group = c10d._get_default_group() if group is None else group
+            backend = process_group._get_backend(self.device)
+            name = backend.get_hccl_comm_name(self.rank)
+            pointers = (ctypes.c_uint64*self.world)()
+            self._checked(self._create(name.encode(), self.rank, self.world, pointers))
+            self.mailbox = int(pointers[self.rank])
+            self.peers = torch.tensor(list(pointers), dtype=torch.int64, device=self.device)
         self.samples = torch.zeros((kSamples, 4), dtype=torch.int64, device=self.device)
         self.release = torch.empty(2, dtype=torch.int64, device=self.device)
         self.acl = ctypes.CDLL("libascendcl.so")
@@ -99,7 +102,6 @@ class ClockAlign:
         self.timeout_cycles = kTimeoutSeconds*1_000_000*self.cycles_per_us
         self.offset_cycles = self.error_bound_cycles = None
         self.calibration = {}
-        self.history, self.last_info = [], {}
         # Materialize the release task before any timed launch/capture.
         self._checked(self._sleep(0, self.release.data_ptr(), self.timeout_cycles, self._stream()))
         torch.npu.current_stream().synchronize()
@@ -134,68 +136,49 @@ class ClockAlign:
         return snap_cycles_per_us((c1-c0)/max(1, (h1-h0)/1000))
 
     def calibrate(self):
-        import time
         import torch
         import torch.distributed as dist
-        self.samples.zero_()
-        torch.npu.current_stream().synchronize()
-        self._checked(self.acl.aclrtMemset(self.mailbox, self.world*512, 0, self.world*512))
-        dist.barrier(group=self.group)
-        self._checked(self._sample(self.peers.data_ptr(), self.samples.data_ptr(),
-                      self.rank, self.world, self.timeout_cycles, self._stream()))
-        raw = self.samples.cpu().tolist()
-        model = estimate_offset(raw)
-        self.offset_cycles, self.error_bound_cycles = model if model else (None, None)
-        self.calibration = dict(rank=self.rank, offset_cycles=self.offset_cycles,
-            min_rtt_cycles=(min(d-a-(c-b) for a, b, c, d in raw if _valid_sample((a,b,c,d)))
-                            if model else None),
-            samples=raw, host_monotonic_ns=time.monotonic_ns())
-        return model is not None
+        def sample(inter):
+            self.samples.zero_()
+            torch.npu.current_stream().synchronize()
+            self._checked(self.acl.aclrtMemset(self.mailbox,self.world*512,0,self.world*512))
+            dist.barrier(group=self.group)
+            if self.gateway:
+                if not inter or self.rank%16==0:
+                    self._checked(self._gateway_sample(self.mailbox,self.samples.data_ptr(),self.rank,
+                                                       int(inter),self.timeout_cycles,self._stream()))
+            else:
+                self._checked(self._sample(self.peers.data_ptr(),self.samples.data_ptr(),self.rank,
+                                           self.world,self.timeout_cycles,self._stream()))
+            raw=self.samples.cpu().tolist()
+            # All ranks must finish before any of them clears a mailbox for the next stage.
+            dist.barrier(group=self.group)
+            return estimate_offset(raw)
 
-    @contextmanager
-    def launch(self, operation):
-        info = {}
-        launched = False
+        local=sample(False)
+        if self.gateway:
+            host=sample(True)
+            peer=self._gather(host or (0,-1))[(self.rank//16)*16]
+            if peer[1]<0:local=None
+            if local:local=(local[0]+peer[0],local[1]+peer[1])
+        self.offset_cycles,self.error_bound_cycles=local or (None,None)
+        return local is not None
 
-        def before_launch():
-            nonlocal launched
-            if launched:
-                raise RuntimeError("one clock-align context requires exactly one launch")
-            launched = True
-            ok = self.calibrate()
-            self._checked(self._sleep(0, self.release.data_ptr(), self.timeout_cycles, self._stream()))
-            local_cycle = int(self.release.cpu()[1])
-            ranks = self._gather((int(ok), local_cycle, self.error_bound_cycles or 0))
-            failed = [rank for rank, row in enumerate(ranks) if not row[0]]
+    def replay_deadlines(self, count):
+        # Calibration, collectives and host/device copies stay outside the measured graph.
+        self._checked(self._sleep(0, self.release.data_ptr(), self.timeout_cycles, self._stream()))
+        local_cycle = int(self.release.cpu()[1])
+        cycles = self._gather((local_cycle,))
+        first = compute_reference_cycle(cycles[0][0], self.lead_us, self.cycles_per_us)
+        return [first + i*self.lead_us*self.cycles_per_us for i in range(count)]
+
+    def release_skews(self, reference, stamps):
+        local = [int(v)+self.offset_cycles for pair in stamps for v in pair]
+        peers = self._gather(local)
+        skews = []
+        for j, deadline in enumerate(reference):
+            failed, skew = validate_release(deadline, [p[j*2:j*2+2] for p in peers])
             if failed:
-                raise RuntimeError(f"{operation}: clock calibration failed on ranks {failed}")
-            reference = compute_reference_cycle(ranks[0][1], self.lead_us, self.cycles_per_us)
-            info.update(reference_cycle=reference, offset_cycles=self.offset_cycles,
-                error_bound_cycles=self.error_bound_cycles,
-                max_error_bound_cycles=max(row[2] for row in ranks),
-                tick_cycles=kTickUs*self.cycles_per_us, lead_us=self.lead_us,
-                cycles_per_us=self.cycles_per_us, local_deadline=reference-self.offset_cycles)
-            self._checked(self._sleep(info["local_deadline"], self.release.data_ptr(),
-                                     self.timeout_cycles, self._stream()))
-
-        yield info, before_launch
-        if not launched:
-            raise RuntimeError("clock-align callback was not called")
-        entered, released = self.release.cpu().tolist()
-        offset = info["offset_cycles"]
-        observed = self._gather((entered+offset, released+offset))
-        failed, skew = validate_release(info["reference_cycle"], observed)
-        if failed:
-            raise RuntimeError(f"{operation}: missed clock-align deadline on ranks {failed}")
-        info.update(local_release=[entered, released], release_cycle=released+offset,
-                    release_skew_cycles=skew, clock_calibration=self.calibration)
-        self.last_info = dict(info)
-        self.history.append(dict(info))
-
-    def metadata(self):
-        if not self.last_info:
-            return {}
-        return dict(self.last_info, aligned_iterations=len(self.history),
-                    max_release_skew_cycles=max(row["release_skew_cycles"] for row in self.history),
-                    history=self.history, protocol="DeepGEMM independent HCCL mailbox per launch",
-                    helper_elf_sha256=self.library_sha256)
+                raise RuntimeError(f"call {j}: missed clock-align deadline on ranks {failed}")
+            skews.append(skew)
+        return skews

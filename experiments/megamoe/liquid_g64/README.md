@@ -1,0 +1,28 @@
+# EP64 LiquidGEMM MegaMoE 验收
+
+目标为四机 950UBX，每机 16 个连续 rank。EP64 在同一静态融合核内使用机内 UDMA 和同号卡间 HNS_1825 RoCE；EP16 冒烟走 HCCL UBMEM。每个 rank 处理 BS 个 token，TopK=8、H=4096、I=1536。每卡有 10 个路由专家（EP64 共 640 个，路由 ID 为 0～639），另有 1 个本地常开专家：后者处理本卡的每个 token，不占 TopK 槽、不过网络，FC2 的 BF16 结果在跨 rank FP32 归并后加一次，最后转 BF16。TopK 命中的路由专家结果先按本地专家顺序加权，再按 token 量化发回；源卡按目的 rank 升序反量化累加。
+
+| 每卡 BS | 4 | 10 | 60 | 448 | 512 |
+|---|---:|---:|---:|---:|---:|
+| EP64 完整融合调用目标（µs） | 70 | 130 | 150 | 338 | 348 |
+
+小 BS（4、10）用独立模板，按专家扫描并直接建立逆映射；BS60、448、512 按源 token 切成 32 片，一次统计并保留每条命中的原始位置。常开专家 FC1 在小/大模板分别用 6/8 对核，与其余向量核发布输入重叠。EP64 输入由同号卡跨机交换，再在机内分发；回传先汇集到同号网关，保留各专家 rank 的 INT8 数据和 FP32 scale，没有在网关提前做跨 rank 加法。现版会传输固定槽位，包括未命中的空槽，实际网络耗时须在四机实测。
+
+参考：[DeepGEMM low-latency 调度](https://github.com/deepseek-ai/DeepGEMM-Ascend/blob/fd5d22d/deep_gemm/include/deep_gemm/mega_moe.hpp)；[EP64 case4 网关协议](https://github.com/yunxing520/DeepEP/blob/3871871bb7bbe06fe6acdc88157c7981ce1eacab/experiments/megamoe/EP64_PIPELINE.md)。两者没有替代本用例的 G64 权重解码或黄金数值顺序。
+
+**运行。** 四台机器的 `test_megamoe` 容器使用相同提交、CANN、torch 和 torch_npu；每台 16 张卡，先运行 `npu-smi info` 检查空闲。使用 Python 3.11 和带 HNS_1825、直连 UDMA、固定设备元数据的 SHMEM SDK（默认复用已安装 DeepEP wheel 中的 SDK，也可指定相同版本的 `SHMEM_ROOT`）。SDK 以 HCCL 广播的唯一 ID 初始化。启动前在四台设置相同的 `MASTER_ADDR`（第 0 台可达地址）、`MASTER_PORT`、`RUN_ID`（新的结果目录名），各台分别设置 `NODE_RANK=0/1/2/3`。然后各台同时执行同一条命令：
+
+```bash
+: "${NODE_RANK:?请设置节点序号 0 至 3}" "${MASTER_ADDR:?请设置主节点地址}" "${MASTER_PORT:?请设置汇合端口}" "${RUN_ID:?请设置本轮目录名}"
+NNODES=4 NODE_RANK="$NODE_RANK" MASTER_ADDR="$MASTER_ADDR" MASTER_PORT="$MASTER_PORT" \
+  bash /root/workspace/DeepEP-roce-support/experiments/megamoe/liquid_g64/run_all.sh \
+  "/root/workspace/megamoe-runs/$RUN_ID"
+```
+
+脚本在节点内编译，所有 rank 共同跑完五个 BS × 均衡/P99，十组依次使用同一组卡。默认合成路由固定种子；也可用 `--routes 路径` 为每个 BS 提供 `ep64-bs4.npy` 等 INT32 数组（形状 `[64, BS, 8]`）。P99 验收按实际输入重新统计十项指标。只做精度检查可加 `--accuracy-only`。没有 EP64 时，在本目录执行 `python3.11 -m unittest test_routes`，可用 NumPy 检查十组路由。单机 16 卡可用 `NNODES=1` 冒烟，结果不用于裁决 EP64 性能。
+
+**精度与计时。** [golden](../../../golden/w4a8_g64_op_golden.py) 负责两层 G64 权重解码、GMM 和 perToken 量化；FC1 共享的 Smooth scale 在生成 INT8 输入时使用，FC2 按专家选择 Smooth scale。要求所有 rank 的 BF16 输出有限且与独立参考逐元素相等。路由分桶内的行序不参与规约顺序；每条命中按逆映射找到自己的 FC2 行。
+
+性能图在同一 stream 上重复六次“无关数据填满 L2 → 预取 INT8 激活及 FP32 scale → 64 KiB NOP → A5 时钟放行 → 单次静态融合核”。先用设备端 ping-pong 校准各卡时钟（四机先校准机内 16 卡，再校准四台的首卡，将偏移换算到全局 rank 0），replay 前更新设备上的六个 deadline，并检查每次是否按时放行。用原生 profiler 的融合核时长，逐次取 64 个 rank 的最大值，舍弃同一 replay 的前三次，后三次取算术平均。不会从计时中扣除融合核内部的通信或全卡屏障。
+
+rank 0 写 `results.json`：`ranks[].us` 为逐卡原始值，`max_rank_us` 为逐次最大值，`mean_us` 对照目标；`different` 是全组不一致元素数，`routing` 含十项指标及路由摘要。各节点还有构建日志、控制台日志，以及每个 case、rank 的原生 profiling 目录。EP64 任一精度、P99 路由或性能门限未过，脚本最终返回非零。

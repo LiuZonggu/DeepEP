@@ -2,7 +2,11 @@
 set -eo pipefail
 d=$(cd "$(dirname "$0")" && pwd)
 source "${ASCEND_HOME_PATH:-/usr/local/Ascend/cann}/set_env.sh"
-export LD_LIBRARY_PATH="/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common:${LD_LIBRARY_PATH:-}"
+sdk_lib=${SHMEM_ROOT:+$SHMEM_ROOT/lib}
+if [[ -z $sdk_lib ]]; then
+    sdk_lib=$(python3.11 -c 'import sysconfig;from pathlib import Path;print(Path(sysconfig.get_path("purelib"))/"deep_ep/.libs")')
+fi
+export LD_LIBRARY_PATH="$sdk_lib:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common:${LD_LIBRARY_PATH:-}"
 export HCCL_NPU_SOCKET_PORT_RANGE=${HCCL_NPU_SOCKET_PORT_RANGE:-47300-47399}
 export HCCL_HOST_SOCKET_PORT_RANGE=${HCCL_HOST_SOCKET_PORT_RANGE:-47500-47599}
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-1}

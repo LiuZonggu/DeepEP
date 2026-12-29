@@ -13,28 +13,37 @@ from routes import TARGET,generate,measure
 from check import make_pack,all_inputs,expected
 
 
-def timing(plan,graph,stream,x,s,out):
-    from reference_clock import ClockAlign
+def timing(plan,forward,stream,x,s,out):
     from torch_npu import profiler
     clock=plan.clock
     data,dst,cmo,sink=plan.flush_buffers
     acl=clock.acl; lib=plan.lib
-    stream.wait_stream(torch.npu.current_stream()); clockdata=[]
-    out.mkdir(parents=True,exist_ok=False)
-    with torch.npu.stream(stream),profiler.profile(activities=[profiler.ProfilerActivity.NPU],
-        experimental_config=profiler._ExperimentalConfig(profiler_level=profiler.ProfilerLevel.Level0,data_simplification=False),
-        on_trace_ready=profiler.tensorboard_trace_handler(str(out))) as prof:
-        for j in range(6):
-            h=stream.npu_stream
+    count=6
+    deadlines=torch.zeros(count,dtype=torch.int64,device=plan.device)
+    stamps=torch.empty((count,2),dtype=torch.int64,device=plan.device)
+    graph=torch.npu.NPUGraph()
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.graph(graph,stream=stream):
+        h=stream.npu_stream
+        for j in range(count):
             lib.megamoe_test_read_l2(2*plan.cores,h,data.data_ptr(),sink.data_ptr(),data.numel())
             clock._checked(acl.aclrtMemcpyAsync(dst.data_ptr(),dst.numel(),data.data_ptr(),data.numel(),3,h))
             for a in (cmo,x,s):
                 clock._checked(acl.aclrtCmoAsync(a.data_ptr(),a.numel()*a.element_size(),0,h))
             lib.megamoe_test_icache(plan.cores,h)
-            with clock.launch("g64") as (info,release):
-                release(); graph.replay()
-            clockdata.append([info["reference_cycle"],info["release_skew_cycles"]])
+            lib.g64_graph_sleep(deadlines.data_ptr()+8*j,stamps.data_ptr()+16*j,clock.timeout_cycles,h)
+            forward()
+    out.mkdir(parents=True,exist_ok=False)
+    with torch.npu.stream(stream),profiler.profile(activities=[profiler.ProfilerActivity.NPU],
+        experimental_config=profiler._ExperimentalConfig(profiler_level=profiler.ProfilerLevel.Level0,data_simplification=False),
+        on_trace_ready=profiler.tensorboard_trace_handler(str(out))) as prof:
+        reference=clock.replay_deadlines(count)
+        deadlines.copy_(torch.tensor([d-clock.offset_cycles for d in reference],dtype=torch.int64))
+        graph.replay()
+        stream.synchronize()
         prof.step()
+    skews=clock.release_skews(reference,stamps.cpu().tolist())
+    graph.reset()
     tables=list(out.rglob("kernel_details.csv"))
     if len(tables)!=1: raise RuntimeError(f"Expected one native kernel table, got {tables}")
     with tables[0].open() as f:
@@ -42,13 +51,18 @@ def timing(plan,graph,stream,x,s,out):
     samples=[float(r["Duration(us)"]) for r in rows]
     if len(samples)!=6 or not all(t>0 and math.isfinite(t) for t in samples):
         raise RuntimeError(f"Expected six full fused calls: {samples}")
-    return dict(us=samples,clock=clockdata)
+    return dict(us=samples,clock=list(zip(reference,skews)))
 
 
 def init_timing(plan,a):
     from reference_clock import ClockAlign
-    plan.clock=ClockAlign(a.library,group=plan.group)
+    plan.clock=ClockAlign(a.library,group=plan.group,mailbox=plan.mailbox)
+    ok=plan.clock.calibrate()
+    if not all(row[0] for row in plan.clock._gather((int(ok),))):
+        raise RuntimeError("A5 clock calibration failed")
     lib,acl=plan.lib,plan.clock.acl
+    lib.g64_graph_sleep.argtypes=[C.c_uint64]*4
+    lib.g64_graph_sleep.restype=None
     lib.megamoe_test_read_l2.argtypes=[C.c_uint32,C.c_void_p,C.c_void_p,C.c_void_p,C.c_uint64]
     lib.megamoe_test_icache.argtypes=[C.c_uint32,C.c_void_p]
     acl.aclrtCmoAsync.argtypes=[C.c_void_p,C.c_size_t,C.c_int,C.c_void_p]
@@ -75,9 +89,13 @@ def run(args):
     for bs in args.bs:
         for name in args.loads:
             ids=generate(w,bs,name) if not (args.routes and name=="p99") else __import__('numpy').load(args.routes/f"ep{w}-bs{bs}.npy",allow_pickle=False)
-            if ids.shape!=(w,bs,8):raise ValueError(f"Unexpected routing shape {ids.shape}")
+            if ids.shape!=(w,bs,8) or ids.dtype.name!="int32":
+                raise ValueError(f"Expected int32 [{w},{bs},8] routes, got {ids.dtype} {ids.shape}")
             metrics=measure(ids)
-            inputs=all_inputs(bs,ids.astype('int32'),rank,dev)
+            fingerprints=[None]*w
+            dist.all_gather_object(fingerprints,metrics['route_sha256'])
+            if len(set(fingerprints))!=1:raise ValueError("Route files differ across ranks")
+            inputs=all_inputs(bs,ids,rank,dev)
             x,s,idx,probs=(v[rank].contiguous() for v in inputs)
             y=torch.empty((bs,H),dtype=torch.bfloat16,device=dev)
             forward=plan.prepare(x,s,idx,probs,w1,w2,smooth,y)
@@ -93,7 +111,7 @@ def run(args):
                      rel_rmse=float(delta.norm()/ref.float().norm().clamp_min(1e-30)),
                      finite=bool(y.isfinite().all() and ref.isfinite().all()))
             if not args.accuracy_only:
-                per.update(timing(plan,graph,stream,x,s,out/f"bs{bs}-{name}"/f"rank{rank:02d}"))
+                per.update(timing(plan,forward,stream,x,s,out/f"bs{bs}-{name}"/f"rank{rank:02d}"))
             details=[None]*w;dist.all_gather_object(details,per);graph.reset()
             acc=all(p["finite"] and p["different"]==0 for p in details)
             result=dict(ep=w,bs=bs,load=name,target_us=TARGET[bs],accuracy=acc,
@@ -101,11 +119,17 @@ def run(args):
             if not args.accuracy_only:
                 times=[max(p["us"][j] for p in details) for j in range(6)]
                 result.update(max_rank_us=times,mean_us=sum(times[3:])/3)
-            result['passed']=acc and (name!='p99' or not metrics['outside_bounds']) and (args.accuracy_only or result['mean_us']<=TARGET[bs])
+                if not rank:
+                    for j,t in enumerate(times):
+                        print(f"EP{w} BS{bs} {name} call {j+1}: max_rank={t:.3f} us "
+                              f"({'retained' if j>=3 else 'warmup'})",flush=True)
+            result['target_met']=(result['mean_us']<=TARGET[bs]) if w==64 and not args.accuracy_only else None
+            result['passed']=acc and (name!='p99' or not metrics['outside_bounds']) and result['target_met'] is not False
             results.append(result)
             if not rank:
                 (out/'results.json').write_text(json.dumps(results,indent=2,allow_nan=False))
                 print({k:v for k,v in result.items() if k not in ('ranks','routing')},flush=True)
+    plan.close()
     return all(r['passed'] for r in results)
 
 
