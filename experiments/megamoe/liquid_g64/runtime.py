@@ -40,13 +40,39 @@ class Plan:
         wire,scratch=C.c_uint64(),C.c_uint64()
         self.lib.g64_sizes(self.shape(capacity),C.byref(wire),C.byref(scratch))
         self.scratch=torch.empty(scratch.value,dtype=torch.uint8,device=self.device)
-        ptrs=(C.c_uint64*self.world)()
-        name=self.group._get_backend(self.device).get_hccl_comm_name(self.rank)
-        rc=self.lib.g64_window_create(name.encode(),self.rank,self.world,ptrs,wire.value)
-        if rc or not all(ptrs):
-            raise RuntimeError(f"EP{self.world} requires UBMEM to every peer; window setup rc={rc}")
-        self.peers=torch.tensor(list(ptrs),dtype=torch.int64,device=self.device)
+        self.gateway=self.mailbox=0
+        if self.world==64:
+            n=self.lib.g64_uid_bytes()
+            uid=C.create_string_buffer(n)
+            msg=[None]
+            self.lib.g64_uid.argtypes=[C.c_void_p]
+            if self.rank==0:
+                rc=self.lib.g64_uid(uid);msg[0]=(rc,uid.raw)
+            dist.broadcast_object_list(msg,src=0)
+            rc,uid.raw=msg[0]
+            if rc:raise RuntimeError(f"SHMEM unique ID: {rc}")
+            base,mailbox=C.c_uint64(),C.c_uint64()
+            self.lib.g64_gateway_create.argtypes=[Shape,C.c_void_p,C.POINTER(C.c_uint64),C.POINTER(C.c_uint64)]
+            rc=self.lib.g64_gateway_create(self.shape(capacity),uid,C.byref(base),C.byref(mailbox))
+            errors=[None]*self.world;dist.all_gather_object(errors,rc)
+            if any(errors):raise RuntimeError(f"4x16 SHMEM gateway setup failed by rank: {errors}")
+            self.gateway,self.mailbox=base.value,mailbox.value
+        else:
+            ptrs=(C.c_uint64*self.world)()
+            name=self.group._get_backend(self.device).get_hccl_comm_name(self.rank)
+            rc=self.lib.g64_window_create(name.encode(),self.rank,self.world,ptrs,wire.value)
+            if rc or not all(ptrs):
+                raise RuntimeError(f"EP16 requires local UBMEM to every peer; window setup rc={rc}")
+            self.peers=torch.tensor(list(ptrs),dtype=torch.int64,device=self.device)
         dist.barrier()
+
+    def close(self):
+        if self.gateway:
+            dist.barrier()
+            self.lib.g64_gateway_close.argtypes=[C.c_uint64]
+            rc=self.lib.g64_gateway_close(self.gateway)
+            if rc:raise RuntimeError(f"SHMEM finalize failed: {rc}")
+            self.gateway=0
 
     def shape(self,bs):
         return Shape(self.world,self.rank,bs,self.capacity,self.cores)
@@ -65,8 +91,9 @@ class Plan:
         for t,s,d in zip(tensors,shapes,types,strict=True):
             if tuple(t.shape)!=s or t.dtype!=d or t.device!=self.device or not t.is_contiguous():
                 raise ValueError(f"Expected contiguous {d} {s} on {self.device}, got {t.shape}, {t.dtype}, {t.device}")
-        buffers=[self.peers,self.scratch,*tensors]
-        args=(C.c_void_p*len(buffers))(*(t.data_ptr() for t in buffers))
+        buffers=[self.scratch,*tensors]
+        base=self.gateway or self.peers.data_ptr()
+        args=(C.c_void_p*(len(buffers)+1))(base,*(t.data_ptr() for t in buffers))
         shape=self.shape(bs)
         def forward():
             _=buffers  # Keep all raw pointer owners alive through graph replay.

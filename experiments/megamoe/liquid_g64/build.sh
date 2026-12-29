@@ -6,7 +6,16 @@ a=${ASCEND_HOME_PATH:-/usr/local/Ascend/cann}
 cc="$a/tools/bisheng_compiler/bin/bisheng"
 inc="$a/$(uname -m)-linux/asc/include"
 flags=(-O2 -std=c++17 -fPIC -xasc --npu-arch=dav-3510 --cce-auto-infer-kernel-type=false --cce-auto-sync=off -ffp-contract=off -I"$inc" -I"$a/include" -I"$a/pkg_inc" -I"$a/include/experiment/runtime" -I"$a/pkg_inc/runtime" -I"$a/compiler/tikcpp/tikcfw" -I"$a/compiler/tikcpp/tikcfw/impl" -I"$a/compiler/tikcpp/tikcfw/interface" -DASCENDC_API_VERSION=2100)
-"$cc" "${flags[@]}" -c "$d/kernel.cpp" -o "$o/kernel.o"
-"$cc" "${flags[@]}" -c "$d/acceptance_kernels.cpp" -o "$o/cache.o"
+pkg=$(python3.11 -c 'import sysconfig;from pathlib import Path;print(Path(sysconfig.get_path("purelib"))/"deep_ep")')
+sdk=${SHMEM_ROOT:-$pkg/_kernel_src/shmem}
+libs=${SHMEM_ROOT:+$SHMEM_ROOT/lib}; libs=${libs:-$pkg/.libs}
+shflags=(-I"$sdk/include" -I"$sdk/src" -I"$sdk/src/device" -I"$sdk/src/device_simt" -DACLSHMEMI_RDMA_K_BACKEND_HNS_1825=1)
+if [[ -f "$sdk/deepep-sdk.json" ]]; then
+    pi=$(python3.11 -c 'import json,sys;print(int(json.load(open(sys.argv[1]))["build"]["hns_1825_pi_on_chip"]))' "$sdk/deepep-sdk.json")
+    shflags+=("-DACLSHMEMI_HNS_1825_PI_ON_CHIP=$pi")
+fi
+"$cc" "${flags[@]}" "${shflags[@]}" -c "$d/kernel.cpp" -o "$o/kernel.o"
+"$cc" "${flags[@]}" "${shflags[@]}" -c "$d/acceptance_kernels.cpp" -o "$o/cache.o"
 g++ -std=c++17 -O2 -fPIC -I"$a/include" -c "$d/clock_mailbox.cpp" -o "$o/window.o"
-"$cc" -shared --cce-fatobj-link "$o/kernel.o" "$o/cache.o" "$o/window.o" -L"$a/lib64" -lruntime -lascendcl -lhccl -lstdc++ -o "$o/libliquid_g64.so"
+g++ -std=c++17 -O2 -fPIC -I"$a/include" -I"$sdk/include" -I"$sdk/src" -c "$d/gateway_host.cpp" -o "$o/gateway.o"
+"$cc" -shared --cce-fatobj-link "$o/kernel.o" "$o/cache.o" "$o/window.o" "$o/gateway.o" -L"$libs" -Wl,-rpath,"$libs" -lshmem -L"$a/lib64" -lruntime -lascendcl -lhccl -lstdc++ -o "$o/libliquid_g64.so"

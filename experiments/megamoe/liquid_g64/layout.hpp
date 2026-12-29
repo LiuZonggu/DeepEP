@@ -24,5 +24,17 @@ struct Layout {
         scratch=staged+E*((tokens+31)/32)*32*sizeof(uint32_t);
     }
 };
+struct GatewayLayout {
+    uint64_t flags,publish,hostInputs,inputs,send,hostReturns,returns,bytes;
+    uint32_t inputStride,returnStride;
+    G64_HD static uint32_t packet(uint32_t bs){return bs*(H+4+2*K*4);}
+    G64_HD explicit GatewayLayout(Shape c){
+        inputStride=align(packet(c.bs)); returnStride=align(c.bs*(H+64));
+        flags=512;publish=flags+4*16*512;hostInputs=publish+inputStride;
+        inputs=hostInputs+4*inputStride;send=inputs+64*inputStride;
+        hostReturns=send+64*returnStride;returns=hostReturns+64*returnStride;
+        bytes=returns+64*returnStride;
+    }
+};
 #undef G64_HD
 }
