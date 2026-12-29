@@ -1,0 +1,110 @@
+"""Export one instrumented G64 replay in the clock domain of rank 0."""
+import json
+from pathlib import Path
+from xml.sax.saxutils import escape
+
+import numpy as np
+
+# Gateway fields: dispatch/return, and the actual transport used by the owning AIV.
+GATEWAYS = {"DispatchRoCE": ("Dispatch", False), "DispatchUDMA": ("Dispatch", True),
+            "ReturnUDMA": ("Combine", True), "ReturnRoCE": ("Combine", False)}
+LABELS = {"SharedFC1":"常开专家 FC1", "Publish":"Dispatch 输入打包", "ReadMetadata":"读取路由元数据",
+          "BuildRoutes":"路由计数 / 前缀和 / 建表", "GatherRows":"收集专家输入行", "RoutedFC1":"路由专家 FC1",
+          "SwiGLUQuant":"SwiGLU + INT8 量化", "FC2":"FC2（含常开专家）", "CombineQuant":"卡内加权 + INT8 量化",
+          "ReturnDirectory":"回传目录", "PackReturn":"回传行打包", "FoldBF16":"按 rank 归并 + 常开结果 → BF16",
+          "WaitDispatch":"等待 Dispatch 就绪", "WaitFC1":"等待 FC1 完成",
+          "WaitActivation":"等待激活完成", "WaitFC2":"等待 FC2 完成"}
+COLORS = {"计算":"#126c87", "路由与搬运":"#778596", "RoCE":"#db7720", "UDMA":"#36966e",
+          "本卡复制":"#8d76ac", "等待对端":"#c35668", "核间屏障":"#bac3c9"}
+
+
+def describe(stage, rank, lane):
+    group, sub = divmod(lane, 3)
+    gate = stage.removeprefix("Wait")
+    if gate in GATEWAYS:
+        phase,local = GATEWAYS[gate]
+        v = group*2+sub-1
+        if sub==0 or not 0<=v<(16 if local else 4):
+            raise ValueError(f"{stage} on invalid lane {lane} at rank {rank}")
+        peer = rank//16*16+v if local else v*16+rank%16
+        transport = "本卡复制" if peer==rank else ("UDMA" if local else "RoCE")
+        if stage!=gate and peer==rank:raise ValueError("Self copy cannot wait on a remote peer")
+        op = "等对端提交" if stage!=gate else ("复制" if peer==rank else "发送及本地完成")
+        args = {"peer_rank":peer,"transport":transport}
+        if peer!=rank:args["qp"]=0 if local else 1
+        return f"{phase} · {transport} · {op}", "等待对端" if stage!=gate else transport, args
+    name=LABELS[stage]
+    if stage in ("SharedFC1","RoutedFC1","FC2"):
+        return name+(" · Cube" if sub==0 else " · W4 解码 / 供数"),"计算",{}
+    if stage.startswith("Wait"):return name,"核间屏障",{}
+    return name,("计算" if stage in ("SwiGLUQuant","CombineQuant","FoldBF16") else "路由与搬运"),{}
+
+
+def write_trace(folder, names, stamps, clocks, *, bs, load, cycles_per_us, reference, release_skew):
+    # stamps=[rank, lane, stage, begin/end], clocks=[rank, offset/error/entered/released/matches_plain].
+    n=len(clocks)
+    if stamps.shape!=(n,84,len(names),2) or clocks.shape!=(n,5) or cycles_per_us<=0:
+        raise ValueError("Invalid G64 trace geometry or device frequency")
+    valid=stamps[...,0]!=0
+    if np.any(valid!=(stamps[...,1]!=0)) or np.any(stamps[...,1]<stamps[...,0]):
+        raise ValueError("Incomplete or reversed device timestamp pair")
+    for stage in ("RoutedFC1","FC2"):
+        if not valid[:,:,names.index(stage)].all():raise ValueError(f"Missing {stage} on a core")
+    if not valid.any(axis=1).all():raise ValueError("Missing device stage on a rank")
+    events=[]; spans=[]
+    def meta(key,pid,tid,**args):
+        events.append(dict(ph="M",name=key,pid=pid,tid=tid,args=args))
+    for rank,(offset,bound,entered,released,match) in enumerate(clocks.tolist()):
+        pid=rank+1; host,device=divmod(rank,16)
+        if bound<0 or not entered+offset<reference<=released+offset:
+            raise ValueError(f"Invalid clock calibration or missed release on rank {rank}")
+        meta("process_name",pid,0,name=f"Host {host} / NPU {device:02d} / Rank {rank:02d}")
+        for lane in range(84):
+            group,sub=divmod(lane,3); tid=lane+1; kind=("AIC","AIV0","AIV1")[sub]
+            meta("thread_name",pid,tid,name=f"{group:02d} · {kind}")
+            meta("thread_sort_index",pid,tid,sort_index=lane)
+            for i in np.flatnonzero(valid[rank,lane]):
+                start,end=map(int,stamps[rank,lane,i]); stage=names[i]
+                label,category,extra=describe(stage,rank,lane)
+                events.append(dict(ph="X",pid=pid,tid=tid,name=label,cat=category,
+                    ts=(start+offset-reference)/cycles_per_us,dur=(end-start)/cycles_per_us,
+                    args=dict(stage=stage,rank=rank,group=group,engine=kind,
+                              start_cycle=str(start),end_cycle=str(end),**extra)))
+        lo=int(stamps[rank,:,:,0][valid[rank]].min()); hi=int(stamps[rank,:,:,1].max())
+        spans.append(hi-lo)
+    slow=int(np.argmax(spans))
+    info=dict(ep=n,bs=bs,load=load,unit="us",cycles_per_us=cycles_per_us,reference_cycle=str(reference),
+              release_skew_us=release_skew/cycles_per_us,overview_rank=slow,
+              clocks=[dict(rank=r,offset_cycles=o,error_bound_cycles=b,entered_cycle=str(a),
+                           released_cycle=str(z),matches_plain=bool(m)) for r,(o,b,a,z,m) in enumerate(clocks.tolist())])
+    folder=Path(folder);folder.mkdir(exist_ok=True,parents=True)
+    with (folder/"pipeline.json").open("w",encoding="utf-8") as f:
+        json.dump(dict(traceEvents=events,displayTimeUnit="ns",otherData=info),f,ensure_ascii=False,separators=(",",":"))
+    _overview(folder/"pipeline.svg",info,[e for e in events if e['ph']=='X' and e['pid']==slow+1])
+    return slow
+
+
+def _overview(path, info, events):
+    lo=min(e['ts'] for e in events); hi=max(e['ts']+e['dur'] for e in events)
+    left=95; width=1230; factor=width/max(hi-lo,1.e-6)
+    svg=['<svg xmlns="http://www.w3.org/2000/svg" width="1360" height="1440" viewBox="0 0 1360 1440">',
+         '<rect width="100%" height="100%" fill="white"/><g font-family="sans-serif" fill="#243342">',
+         f'<text x="20" y="29" font-size="19">EP{info["ep"]} · BS{info["bs"]} · {info["load"]} · Rank {info["overview_rank"]} 核内流水</text>',
+         '<text x="20" y="53" font-size="12">显示打点跨度最长的 rank；横轴是相对 rank 0 放行时刻的 µs。悬停查看阶段、对端和时长。</text>']
+    for j,(label,color) in enumerate(COLORS.items()):
+        x=20+155*j
+        svg += [f'<rect x="{x}" y="67" width="14" height="10" fill="{color}"/>',
+                f'<text x="{x+19}" y="77" font-size="12">{label}</text>']
+    for j in range(9):
+        x=left+width*j/8
+        svg += [f'<path d="M{x} 105 V1410" stroke="#e4eaee"/>',
+                f'<text x="{x}" y="99" font-size="12" text-anchor="middle">{lo+(hi-lo)*j/8:.2f}</text>']
+    for lane in range(84):
+        group,sub=divmod(lane,3);kind=("AIC","AIV0","AIV1")[sub]
+        svg.append(f'<text x="14" y="{117+lane*15.4:.1f}" font-size="11">{group:02d} / {kind}</text>')
+    for e in events:
+        lane=e['tid']-1;args=e['args'];peer=f' · 对端 {args["peer_rank"]}' if "peer_rank" in args else ""
+        title=escape(f'{e["name"]}{peer}：{e["ts"]:.3f}–{e["ts"]+e["dur"]:.3f} µs（{e["dur"]:.3f} µs）')
+        svg.append(f'<rect x="{left+(e["ts"]-lo)*factor:.3f}" y="{107+lane*15.4:.1f}" '
+                   f'width="{max(.15,e["dur"]*factor):.3f}" height="10" fill="{COLORS[e["cat"]]}"><title>{title}</title></rect>')
+    path.write_text("\n".join(svg+['</g></svg>']),encoding="utf-8")

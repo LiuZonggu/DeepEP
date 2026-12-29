@@ -26,3 +26,10 @@ NNODES=4 NODE_RANK="$NODE_RANK" MASTER_ADDR="$MASTER_ADDR" MASTER_PORT="$MASTER_
 性能图在同一 stream 上重复六次“无关数据填满 L2 → 预取 INT8 激活及 FP32 scale → 64 KiB NOP → A5 时钟放行 → 单次静态融合核”。先用设备端 ping-pong 校准各卡时钟（四机先校准机内 16 卡，再校准四台的首卡，将偏移换算到全局 rank 0），replay 前更新设备上的六个 deadline，并检查每次是否按时放行。用原生 profiler 的融合核时长，逐次取 64 个 rank 的最大值，舍弃同一 replay 的前三次，后三次取算术平均。不会从计时中扣除融合核内部的通信或全卡屏障。
 
 rank 0 写 `results.json`：`ranks[].us` 为逐卡原始值，`max_rank_us` 为逐次最大值，`mean_us` 对照目标；`different` 是全组不一致元素数，`routing` 含十项指标及路由摘要。各节点还有构建日志、控制台日志，以及每个 case、rank 的原生 profiling 目录。EP64 任一精度、P99 路由或性能门限未过，脚本最终返回非零。
+
+**EP64 核内流水 trace。** 默认性能测试每组做完原生 profiler 的六次调用后，用同一组输入、同样的清缓存和定时放行再做一次带打点的 aclGraph 回放。十组 case 分别出图，不用额外参数。`--accuracy-only` 和 EP16 冒烟不采流水。打点回放的 BF16 输出与普通核逐元素比较（`trace_matches_plain`），其耗时不计入 `mean_us` 或目标判定。
+
+- 在 **rank 0 所在机器** 打开 `<结果目录>/bs4-balanced/pipeline.svg`：无需工具，默认展示打点跨度最长的 rank；每组三行是 AIC、AIV0、AIV1，悬停可读时长。其他 BS、P99 在各自的 case 目录。
+- 将同目录 `pipeline.json` 拖入 [Perfetto](https://ui.perfetto.dev/)（Chrome Trace Event 格式），展开对应主机和 rank，可查看 64 个 rank × 84 条核轨道。无需汇集四机文件。每个网络区间带 `peer_rank`、传输类型及 QP，自拷单列；左侧输入打包与常开 FC1 是否重叠可直接对照。
+- 时间戳来自每个核的设备计数器。所有 rank 共用 rank 0 的放行时刻为零点，保留启动偏差；`otherData.clocks` 记录各卡偏移和校准误差界，`release_skew_us` 为实测放行偏差。跨卡差异接近校准误差时不宜判断先后。
+- 颜色表示所处阶段：GMM 的 AIC 轨道含矩阵计算及其依赖，AIV 轨道含解码供数；通信段含提交与本地完成，等对端标志、四处混合核屏障单独标记。阶段时长包含内部等待，空白表示未打点区间；这张图不等同于网卡传输或 Cube 指令级利用率。

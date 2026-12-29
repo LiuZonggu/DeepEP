@@ -87,7 +87,7 @@ class Plan:
     def shape(self,bs):
         return Shape(self.world,self.rank,bs,self.capacity,self.cores)
 
-    def prepare(self,x,scale,ids,probs,w1,w2,smooth,y):
+    def prepare(self,x,scale,ids,probs,w1,w2,smooth,y,stamps=None):
         bs=x.size(0)
         if not 1<=bs<=self.capacity:
             raise ValueError("Invalid batch size")
@@ -105,6 +105,18 @@ class Plan:
         base=self.gateway or self.peers.data_ptr()
         args=(C.c_void_p*(len(buffers)+1))(base,*(t.data_ptr() for t in buffers))
         shape=self.shape(bs)
+        if stamps is not None:
+            if self.world!=64:raise ValueError("Gateway pipeline tracing requires EP64")
+            self.lib.g64_trace_stages.restype=C.c_char_p
+            expected=(3*self.cores,len(self.lib.g64_trace_stages().split()),2)
+            if tuple(stamps.shape)!=expected or stamps.dtype!=torch.int64 or stamps.device!=self.device or not stamps.is_contiguous():
+                raise ValueError(f"Expected contiguous int64 trace buffer {expected} on {self.device}")
+            self.lib.g64_trace_forward.argtypes=[*self.lib.g64_forward.argtypes,C.c_void_p]
+            self.lib.g64_trace_forward.restype=None
+            def traced():
+                _=buffers
+                self.lib.g64_trace_forward(torch.npu.current_stream().npu_stream,args,shape,stamps.data_ptr())
+            return traced
         def forward():
             _=buffers  # Keep all raw pointer owners alive through graph replay.
             self.lib.g64_forward(torch.npu.current_stream().npu_stream,args,shape)

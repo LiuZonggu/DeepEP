@@ -13,12 +13,10 @@ from routes import TARGET,generate,measure
 from check import make_pack,all_inputs,expected
 
 
-def timing(plan,forward,stream,x,s,out):
-    from torch_npu import profiler
+def prepared_graph(plan,forward,stream,x,s,count):
     clock=plan.clock
     data,dst,cmo,sink=plan.flush_buffers
     acl=clock.acl; lib=plan.lib
-    count=6
     deadlines=torch.zeros(count,dtype=torch.int64,device=plan.device)
     stamps=torch.empty((count,2),dtype=torch.int64,device=plan.device)
     graph=torch.npu.NPUGraph()
@@ -33,14 +31,26 @@ def timing(plan,forward,stream,x,s,out):
             lib.megamoe_test_icache(plan.cores,h)
             lib.g64_graph_sleep(deadlines.data_ptr()+8*j,stamps.data_ptr()+16*j,clock.timeout_cycles,h)
             forward()
+    return graph,deadlines,stamps
+
+
+def aligned_replay(clock,graph,deadlines,stream):
+    reference=clock.replay_deadlines(deadlines.numel())
+    deadlines.copy_(torch.tensor([d-clock.offset_cycles for d in reference],dtype=torch.int64))
+    graph.replay()
+    stream.synchronize()
+    return reference
+
+
+def timing(plan,forward,stream,x,s,out):
+    from torch_npu import profiler
+    clock=plan.clock
+    graph,deadlines,stamps=prepared_graph(plan,forward,stream,x,s,6)
     out.mkdir(parents=True,exist_ok=False)
     with torch.npu.stream(stream),profiler.profile(activities=[profiler.ProfilerActivity.NPU],
         experimental_config=profiler._ExperimentalConfig(profiler_level=profiler.ProfilerLevel.Level0,data_simplification=False),
         on_trace_ready=profiler.tensorboard_trace_handler(str(out))) as prof:
-        reference=clock.replay_deadlines(count)
-        deadlines.copy_(torch.tensor([d-clock.offset_cycles for d in reference],dtype=torch.int64))
-        graph.replay()
-        stream.synchronize()
+        reference=aligned_replay(clock,graph,deadlines,stream)
         prof.step()
     skews=clock.release_skews(reference,stamps.cpu().tolist())
     graph.reset()
@@ -52,6 +62,34 @@ def timing(plan,forward,stream,x,s,out):
     if len(samples)!=6 or not all(t>0 and math.isfinite(t) for t in samples):
         raise RuntimeError(f"Expected six full fused calls: {samples}")
     return dict(us=samples,clock=list(zip(reference,skews)))
+
+
+def pipeline(plan,stream,x,s,idx,probs,w1,w2,smooth,y,out,load):
+    from pipeline_trace import write_trace
+    clock=plan.clock
+    plan.lib.g64_trace_stages.restype=C.c_char_p
+    names=plan.lib.g64_trace_stages().decode().split()
+    markers=torch.zeros((plan.cores*3,len(names),2),dtype=torch.int64,device=plan.device)
+    traced_y=torch.empty_like(y)
+    launch=plan.prepare(x,s,idx,probs,w1,w2,smooth,traced_y,stamps=markers)
+    graph,deadlines,stamps=prepared_graph(plan,launch,stream,x,s,1)
+    with torch.npu.stream(stream):
+        markers.zero_();traced_y.fill_(float('nan'))
+        reference=aligned_replay(clock,graph,deadlines,stream)
+    released=stamps.cpu().tolist()
+    skew=clock.release_skews(reference,released)[0]
+    matches=torch.equal(traced_y,y)
+    header=torch.tensor([clock.offset_cycles,clock.error_bound_cycles,*released[0],int(matches)],
+                        device=plan.device,dtype=torch.int64)
+    local=torch.cat((header,markers.flatten()))
+    ranks=torch.empty(plan.world*local.numel(),device=plan.device,dtype=torch.int64)
+    dist.all_gather_into_tensor(ranks,local)
+    graph.reset()
+    if not plan.rank:
+        raw=ranks.cpu().numpy().reshape(plan.world,-1)
+        write_trace(out,names,raw[:,5:].reshape(plan.world,*markers.shape),raw[:,:5],
+                    bs=len(x),load=load,cycles_per_us=clock.cycles_per_us,reference=reference[0],release_skew=skew)
+    return matches
 
 
 def init_timing(plan,a):
@@ -112,6 +150,9 @@ def run(args):
                      finite=bool(y.isfinite().all() and ref.isfinite().all()))
             if not args.accuracy_only:
                 per.update(timing(plan,forward,stream,x,s,out/f"bs{bs}-{name}"/f"rank{rank:02d}"))
+                if w==64:
+                    per['trace_matches_plain']=pipeline(plan,stream,x,s,idx,probs,w1,w2,smooth,y,
+                                                       out/f"bs{bs}-{name}",name)
             details=[None]*w;dist.all_gather_object(details,per);graph.reset()
             acc=all(p["finite"] and p["different"]==0 for p in details)
             result=dict(ep=w,bs=bs,load=name,target_us=TARGET[bs],accuracy=acc,
@@ -125,6 +166,11 @@ def run(args):
                               f"({'retained' if j>=3 else 'warmup'})",flush=True)
             result['target_met']=(result['mean_us']<=TARGET[bs]) if w==64 and not args.accuracy_only else None
             result['passed']=acc and (name!='p99' or not metrics['outside_bounds']) and result['target_met'] is not False
+            if 'trace_matches_plain' in per:
+                result['pipeline_trace']=f"bs{bs}-{name}/pipeline.json"
+                result['pipeline_overview']=f"bs{bs}-{name}/pipeline.svg"
+                result['trace_matches_plain']=all(p['trace_matches_plain'] for p in details)
+                result['passed'] &= result['trace_matches_plain']
             results.append(result)
             if not rank:
                 (out/'results.json').write_text(json.dumps(results,indent=2,allow_nan=False))
