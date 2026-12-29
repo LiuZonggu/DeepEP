@@ -375,5 +375,6 @@ extern "C" void g64_trace_forward(void* stream,uint8_t** p,G64::Shape c,uint8_t*
 }
 #undef G64_ARGS
 #define G64_STAGE_NAME(s) #s " "
+extern "C" unsigned g64_trace_record_words(){return G64::TraceWords;}
 extern "C" const char* g64_trace_stages(){return G64_STAGE_LIST(G64_STAGE_NAME);}
 #undef G64_STAGE_NAME

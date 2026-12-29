@@ -41,9 +41,9 @@ def describe(stage, rank, lane):
 
 
 def write_trace(folder, names, stamps, clocks, *, bs, load, cycles_per_us, reference, release_skew):
-    # stamps=[rank, lane, stage, begin/end], clocks=[rank, offset/error/entered/released/matches_plain].
+    # stamps=[rank, lane, stage, begin/end/data bytes], clocks=[rank, offset/error/entered/released/matches_plain].
     n=len(clocks)
-    if stamps.shape!=(n,84,len(names),2) or clocks.shape!=(n,5) or cycles_per_us<=0:
+    if stamps.shape!=(n,84,len(names),3) or clocks.shape!=(n,5) or cycles_per_us<=0:
         raise ValueError("Invalid G64 trace geometry or device frequency")
     valid=stamps[...,0]!=0
     if np.any(valid!=(stamps[...,1]!=0)) or np.any(stamps[...,1]<stamps[...,0]):
@@ -64,8 +64,11 @@ def write_trace(folder, names, stamps, clocks, *, bs, load, cycles_per_us, refer
             meta("thread_name",pid,tid,name=f"{group:02d} · {kind}")
             meta("thread_sort_index",pid,tid,sort_index=lane)
             for i in np.flatnonzero(valid[rank,lane]):
-                start,end=map(int,stamps[rank,lane,i]); stage=names[i]
+                start,end,data_bytes=map(int,stamps[rank,lane,i]); stage=names[i]
                 label,category,extra=describe(stage,rank,lane)
+                if stage in GATEWAYS:
+                    if data_bytes<=0:raise ValueError(f"Missing gateway byte count: rank {rank}, lane {lane}, {stage}")
+                    extra["data_bytes"]=data_bytes  # sum of actual transfer descriptors; excludes commit
                 events.append(dict(ph="X",pid=pid,tid=tid,name=label,cat=category,
                     ts=(start+offset-reference)/cycles_per_us,dur=(end-start)/cycles_per_us,
                     args=dict(stage=stage,rank=rank,group=group,engine=kind,

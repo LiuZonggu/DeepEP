@@ -125,7 +125,7 @@ class Plan:
         if stamps is not None:
             if self.world!=64:raise ValueError("Gateway pipeline tracing requires EP64")
             self.lib.g64_trace_stages.restype=C.c_char_p
-            expected=(3*self.cores,len(self.lib.g64_trace_stages().split()),2)
+            expected=(3*self.cores,len(self.lib.g64_trace_stages().split()),self.lib.g64_trace_record_words())
             if tuple(stamps.shape)!=expected or stamps.dtype!=torch.int64 or stamps.device!=self.device or not stamps.is_contiguous():
                 raise ValueError(f"Expected contiguous int64 trace buffer {expected} on {self.device}")
             self.lib.g64_trace_forward.argtypes=[*self.lib.g64_forward.argtypes,C.c_void_p]

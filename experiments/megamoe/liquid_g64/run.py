@@ -69,7 +69,7 @@ def pipeline(plan,stream,x,s,idx,probs,w1,w2,smooth,y,out,load):
     clock=plan.clock
     plan.lib.g64_trace_stages.restype=C.c_char_p
     names=plan.lib.g64_trace_stages().decode().split()
-    markers=torch.zeros((plan.cores*3,len(names),2),dtype=torch.int64,device=plan.device)
+    markers=torch.zeros((plan.cores*3,len(names),plan.lib.g64_trace_record_words()),dtype=torch.int64,device=plan.device)
     traced_y=torch.empty_like(y)
     launch=plan.prepare(x,s,idx,probs,w1,w2,smooth,traced_y,stamps=markers)
     graph,deadlines,stamps=prepared_graph(plan,launch,stream,x,s,1)

@@ -31,6 +31,8 @@ namespace G64 {
 enum class Stage : unsigned { G64_STAGE_LIST(G64_STAGE_ENUM) Count };
 #undef G64_STAGE_ENUM
 
+// Each slot holds start/end device cycles and (gateway transfers only) data bytes.
+constexpr unsigned TraceWords=3;
 template<bool Enabled>
 struct StageTrace {
     __gm__ int64_t* row;
@@ -42,16 +44,19 @@ struct StageTrace {
 #else
             const unsigned lane=3*block;
 #endif
-            row=(__gm__ int64_t*)base+2*unsigned(Stage::Count)*lane;
+            row=(__gm__ int64_t*)base+TraceWords*unsigned(Stage::Count)*lane;
         }
     }
     __aicore__ inline void begin(Stage s) const {
-        if constexpr(Enabled)AscendC::WriteGmBypassDCache(row+2*unsigned(s),AscendC::GetSystemCycle());
+        if constexpr(Enabled)AscendC::WriteGmBypassDCache(row+TraceWords*unsigned(s),AscendC::GetSystemCycle());
+    }
+    __aicore__ inline void bytes(Stage s,unsigned n) const {
+        if constexpr(Enabled)AscendC::WriteGmBypassDCache(row+TraceWords*unsigned(s)+2,int64_t(n));
     }
     __aicore__ inline void end(Stage s) const {
         if constexpr(Enabled){
             AscendC::PipeBarrier<PIPE_ALL>();
-            AscendC::WriteGmBypassDCache(row+2*unsigned(s)+1,AscendC::GetSystemCycle());
+            AscendC::WriteGmBypassDCache(row+TraceWords*unsigned(s)+1,AscendC::GetSystemCycle());
         }
     }
 };

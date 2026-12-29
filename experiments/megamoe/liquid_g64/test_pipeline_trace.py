@@ -14,18 +14,19 @@ class PipelineTrace(unittest.TestCase):
         # Synthetic device counters only for testing the exporter. Rank 1 starts
         # two us late; normalizing each rank to its own first event would erase it.
         names=["WaitDispatch","Publish","RoutedFC1","FC2","DispatchRoCE","WaitDispatchRoCE"]
-        stamps=np.zeros((2,84,len(names),2),np.int64)
+        stamps=np.zeros((2,84,len(names),3),np.int64)
         clocks=np.zeros((2,5),np.int64)
         ref=10**16  # Subtract as integers before converting to viewer microseconds.
         for r,offset in enumerate((7000,-3100)):
             base=ref-offset+10+2000*r
             clocks[r]=(offset,12,ref-offset-100,ref-offset+1,1)
-            stamps[r,0,0]=[base,base+1000]
-            stamps[r,19,1]=[base+100,base+800]
-            stamps[r,:,2]=[base+4100,base+5100]
-            stamps[r,:,3]=[base+5600,base+6100+500*r]
-            stamps[r,2,4]=[base+1010,base+2000] # AIV1 of group 0 -> gateway on host 1.
-            stamps[r,2,5]=[base+2001,base+2100]
+            stamps[r,0,0,:2]=[base,base+1000]
+            stamps[r,19,1,:2]=[base+100,base+800]
+            stamps[r,:,2,:2]=[base+4100,base+5100]
+            stamps[r,:,3,:2]=[base+5600,base+6100+500*r]
+            stamps[r,2,4,:2]=[base+1010,base+2000] # AIV1 of group 0 -> gateway on host 1.
+            stamps[r,2,4,2]=16656
+            stamps[r,2,5,:2]=[base+2001,base+2100]
         with tempfile.TemporaryDirectory() as folder:
             slow=write_trace(folder,names,stamps,clocks,bs=4,load="balanced",
                              cycles_per_us=1000,reference=ref,release_skew=0)
@@ -37,6 +38,7 @@ class PipelineTrace(unittest.TestCase):
             self.assertAlmostEqual(pick(1,"WaitDispatch",0)["ts"]-pick(0,"WaitDispatch",0)["ts"],2)
             self.assertLess(pick(0,"Publish",19)["ts"],pick(0,"WaitDispatch",0)["ts"]+1)
             self.assertEqual(pick(1,"DispatchRoCE",2)["args"]["peer_rank"],17)
+            self.assertEqual(pick(1,"DispatchRoCE",2)["args"]["data_bytes"],16656)
             self.assertEqual(pick(1,"WaitDispatchRoCE",2)["cat"],"等待对端")
             self.assertEqual(pick(0,"RoutedFC1",0)["dur"],1)
             self.assertEqual(ET.parse(Path(folder)/"pipeline.svg").getroot().tag,"{http://www.w3.org/2000/svg}svg")
