@@ -10,7 +10,7 @@
 
 参考：[DeepGEMM low-latency 调度](https://github.com/deepseek-ai/DeepGEMM-Ascend/blob/fd5d22d/deep_gemm/include/deep_gemm/mega_moe.hpp)；[EP64 case4 网关协议](https://github.com/yunxing520/DeepEP/blob/3871871bb7bbe06fe6acdc88157c7981ce1eacab/experiments/megamoe/EP64_PIPELINE.md)。两者没有替代本用例的 G64 权重解码或黄金数值顺序。
 
-**运行。** 四台机器的 `test_megamoe` 容器使用相同提交、CANN、torch 和 torch_npu；每台 16 张卡，先运行 `npu-smi info` 检查空闲。使用 Python 3.11 和带 HNS_1825、直连 UDMA、固定设备元数据的 SHMEM SDK（默认复用已安装 DeepEP wheel 中的 SDK，也可指定相同版本的 `SHMEM_ROOT`）。SDK 以 HCCL 广播的唯一 ID 初始化。启动前在四台设置相同的 `MASTER_ADDR`（第 0 台可达地址）、`MASTER_PORT`、`RUN_ID`（新的结果目录名），各台分别设置 `NODE_RANK=0/1/2/3`。然后各台同时执行同一条命令：
+**运行。** 四台机器的 `test_megamoe` 容器使用相同提交、CANN、torch 和 torch_npu；每台 16 张卡，先运行 `npu-smi info` 检查空闲。使用 Python 3.11 和带 HNS_1825、直连 UDMA、固定设备元数据的 SHMEM SDK（默认复用已安装 DeepEP wheel 中的 SDK，也可指定相同版本的 `SHMEM_ROOT`）。SDK 以 HCCL 广播的唯一 ID 初始化。启动时检查四个不同 Linux 主机、每机连续 16 个 rank、15 个机内 UDMA 对端及 3 个跨机 RoCE 网关；检查失败即退出，不回退为跨机 UBMEM。构建时会离线验证五个 BS 的全部 64×64 对源卡和专家卡的分发、回传地址。启动前在四台设置相同的 `MASTER_ADDR`（第 0 台可达地址）、`MASTER_PORT`、`RUN_ID`（新的结果目录名），各台分别设置 `NODE_RANK=0/1/2/3`。然后各台同时执行同一条命令：
 
 ```bash
 : "${NODE_RANK:?请设置节点序号 0 至 3}" "${MASTER_ADDR:?请设置主节点地址}" "${MASTER_PORT:?请设置汇合端口}" "${RUN_ID:?请设置本轮目录名}"

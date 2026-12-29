@@ -10,7 +10,10 @@ pkg=$(python3.11 -c 'import sysconfig;from pathlib import Path;print(Path(syscon
 sdk=${SHMEM_ROOT:-$pkg/_kernel_src/shmem}
 libs=${SHMEM_ROOT:+$SHMEM_ROOT/lib}; libs=${libs:-$pkg/.libs}
 shflags=(-I"$sdk/include" -I"$sdk/src" -I"$sdk/src/device" -I"$sdk/src/device_simt" -DACLSHMEMI_RDMA_K_BACKEND_HNS_1825=1)
+g++ -std=c++17 -O2 "$d/test_gateway.cpp" -o "$o/test_gateway"
+"$o/test_gateway"
 if [[ -f "$sdk/deepep-sdk.json" ]]; then
+    python3.11 -c 'import json,sys; b=json.load(open(sys.argv[1]))["build"];sys.exit(0 if b["rdma_backend"]=="HNS_1825" else "SHMEM_ROOT requires HNS_1825")' "$sdk/deepep-sdk.json"
     pi=$(python3.11 -c 'import json,sys;print(int(json.load(open(sys.argv[1]))["build"]["hns_1825_pi_on_chip"]))' "$sdk/deepep-sdk.json")
     shflags+=("-DACLSHMEMI_HNS_1825_PI_ON_CHIP=$pi")
 fi

@@ -25,6 +25,17 @@ struct Layout {
     }
 };
 struct GatewayLayout {
+    struct Transfer { uint64_t src,dst; unsigned len; };
+    G64_HD static bool local(unsigned phase){return phase==1||phase==2;}
+    G64_HD static unsigned sourceSlot(unsigned r){return r%16*4+r/16;}
+    G64_HD static unsigned peer(unsigned phase,unsigned r,unsigned v){return local(phase)?r/16*16+v:v*16+r%16;}
+    G64_HD Transfer transfer(unsigned phase,unsigned r,unsigned v,unsigned h,unsigned bs) const {
+        const unsigned me=local(phase)?r%16:r/16;
+        if(phase==0)return {publish,hostInputs+me*inputStride,packet(bs)};
+        if(phase==1)return {hostInputs,inputs+me*4*inputStride,4*inputStride};
+        if(phase==2)return {send+(v*4+h)*returnStride,hostReturns+(h*16+me)*returnStride,bs*(H+64)};
+        return {hostReturns+v*16*returnStride,returns+me*16*returnStride,16*returnStride};
+    }
     uint64_t flags,publish,hostInputs,inputs,send,hostReturns,returns,bytes;
     uint32_t inputStride,returnStride;
     G64_HD static uint32_t packet(uint32_t bs){return bs*(H+4+2*K*4);}

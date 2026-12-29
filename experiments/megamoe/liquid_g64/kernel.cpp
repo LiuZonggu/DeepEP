@@ -237,7 +237,7 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
         SyncAll<true>();epoch=ReadGmBypassDCache((__gm__ uint32_t*)wire);
         gw.exchange(0,epoch);gw.exchange(1,epoch);
         for(unsigned p=v;p<c.world;p+=workers){
-            auto* meta=wire+gw.l.inputs+((p%16)*4+p/16)*gw.l.inputStride+c.bs*(H+4);
+            auto* meta=wire+gw.l.inputs+gw.l.sourceSlot(p)*gw.l.inputStride+c.bs*(H+4);
             copyBytes(tmp+p*bytes,meta,bytes);copyBytes(tmp+(c.world+p)*bytes,meta+bytes,bytes);
         }
     }else{
@@ -254,7 +254,7 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
     for(unsigned r=c.bs+v;r<nr;r+=workers){unsigned tok=ReadGmBypassDCache(pairs+2*r)/K;
         if constexpr(Network){
             const unsigned p=tok/c.bs,t=tok%c.bs;
-            auto* pkt=wire+gw.l.inputs+((p%16)*4+p/16)*gw.l.inputStride;
+            auto* pkt=wire+gw.l.inputs+gw.l.sourceSlot(p)*gw.l.inputStride;
             copyBytes(tmp+l.a1+uint64_t(r)*H,pkt+t*H,H);
             WriteGmBypassDCache((__gm__ uint32_t*)(tmp+l.s1)+r,ReadGmBypassDCache((__gm__ uint32_t*)(pkt+c.bs*H)+t));
             continue;

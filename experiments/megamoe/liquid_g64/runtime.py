@@ -1,5 +1,6 @@
 """Static G64 forward for UBMEM EP groups; one plan per communication group."""
 import ctypes as C
+import os
 from pathlib import Path
 import torch
 import torch.distributed as dist
@@ -42,6 +43,15 @@ class Plan:
         self.scratch=torch.empty(scratch.value,dtype=torch.uint8,device=self.device)
         self.gateway=self.mailbox=0
         if self.world==64:
+            boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            visible=os.environ.get("ASCEND_RT_VISIBLE_DEVICES","")
+            ranks=[None]*64
+            dist.all_gather_object(ranks,(boot,visible,self.device.index))
+            hosts={r[0] for r in ranks}
+            for first in range(0,64,16):
+                block=ranks[first:first+16]
+                if len(hosts)!=4 or len({r[:2] for r in block})!=1 or [r[2] for r in block]!=list(range(16)):
+                    raise ValueError("EP64 requires four Linux hosts with contiguous ranks and local devices 0..15")
             n=self.lib.g64_uid_bytes()
             uid=C.create_string_buffer(n)
             msg=[None]
