@@ -35,3 +35,15 @@ rank 0 写 `results.json`：`ranks[].us` 为逐卡原始值，`max_rank_us` 为�
 - 将同目录 `pipeline.json` 拖入 [Perfetto](https://ui.perfetto.dev/)（Chrome Trace Event 格式），展开对应主机和 rank，可查看 64 个 rank × 84 条核轨道。无需汇集四机文件。每个网络区间带 `peer_rank`、传输类型及 QP，自拷单列；可对照 Dispatch、实际路由的两层 GMM 和 Combine 的先后与等待。
 - 时间戳来自每个核的设备计数器。所有 rank 共用 rank 0 的放行时刻为零点，保留启动偏差；`otherData.clocks` 记录各卡偏移和校准误差界，`release_skew_us` 为实测放行偏差。跨卡差异接近校准误差时不宜判断先后。
 - 颜色表示所处阶段：GMM 的 AIC 轨道含矩阵计算及其依赖，AIV 轨道含解码供数；通信段含提交与本地完成，等对端标志、四处混合核屏障单独标记。阶段时长包含内部等待，空白表示未打点区间；这张图不等同于网卡传输或 Cube 指令级利用率。
+
+**用于优化的数据（EP64 默认采集）。** 四台使用上面的同一条 `run_all.sh` 命令。rank 0 随每个 case 更新 `optimization.csv`，先看差目标多少、后三次谁拖尾、精度与路由是否有效、数据请求字节是否吻合，再进入对应 `bs*-balanced/` 或 `bs*-p99/` 查明细。正式耗时取未打点核，其他阶段耗时来自另外一次打点回放，两者的慢卡可以不同。
+
+| 要定位的问题 | 文件和口径 |
+|---|---|
+| 哪张卡慢，还是放行不齐？ | `results.json → native_calls` 保留六次的全部并列最慢 rank、max/P50/P95 和跨卡放行偏差。每卡 `release_delay_us` 是从同一时钟截止点到实际放行的差值；慢样本不删除。逐卡保留实际使用的 L2 刷新字节数、时钟频率和原生 kernel 表相对路径。 |
+| 负载、分块还是等待？ | `ranks.csv` 将每卡六次耗时与实测专家行数、副本行数、活跃槽、最热槽行数对齐；11 槽明细仍在 `results.json`。M 块数按每槽向上取整到 256 行，填充率和 FC1/FC2 输出块数是调度推导值，不是 Cube 利用率。 |
+| 核间拖尾与通信重叠？ | `stages.csv` 按 rank、阶段、引擎列出首入/末出、区间并集、最后结束的核组、结束拖尾（max−P50）。`ranks.csv` 的重叠是同一卡 AIC 的 FC1/FC2 区间并集，与非自拷的 RoCE/UDMA 发送至本地完成区间并集的交集；对端等待和混合核屏障单列。阶段内部仍可能含依赖等待，各列不能简单相加。 |
+| 是流量、提交，还是等对端？ | `links.csv` 每行一条有向链路的一个阶段，记录 rank/peer、QP、执行 PUT/quiet 的 AIV 核组、设备观察到的数据请求字节、提交标志字节及按协议推导的 PUT 数、有效路由行和发送行槽、传输及等对端耗时。每组 2,304 行，自拷不计网络。稀疏 RoCE 回传即使没有有效行仍有目录。请求字节/时间是应用层速率，**不是 NIC 线速**；网卡重传、拥塞计数和物理 SQ/CQ 落核未采集。 |
+| 能否复现同一负载和构建？ | `routes.npy` 保存本次实际逻辑 TopK 输入并与 SHA-256 核对。`run_manifest.json` 保存四机 commit、工作树状态、二进制摘要、CANN/驱动/torch/SHMEM 版本、运行参数。各节点的 `npu-<节点>-before/after.log` 保留设备与占用快照；原生 profiler 文件仍在各自节点。 |
+
+默认不采 PMU。如阶段表指向计算核，可只选一个 case，在原命令结果目录后追加 `--bs 60 --loads p99 --pmu PipeUtilization`（使用新的结果目录）。也可单选 `Memory` 或 `L2Cache`。所选组经 torch_npu 原生 profiler Level1 仅采独立诊断回放，原始文件放在各节点 `bs60-p99/pmu-<组>/rankNN/`；各 rank 的 `pmu_native_tables` 列出发现的原生任务表，空列表表示未得到对应表。以目标设备实际导出的列为准，不把整核 PMU 拆算为各阶段指标。正式六次计时仍为 Level0。

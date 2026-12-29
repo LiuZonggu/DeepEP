@@ -12,6 +12,12 @@ export HCCL_HOST_SOCKET_PORT_RANGE=${HCCL_HOST_SOCKET_PORT_RANGE:-47500-47599}
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-1}
 out=${1:?supply a new result directory}; shift; mkdir -p "$out"
 if [[ -e "$out/results.json" ]]; then echo "Result directory already used: $out" >&2; exit 2; fi
+if [[ ${NNODES:-1} == 4 ]]; then
+    # Independent snapshots, taken outside device timing. Keep output even if SMI is unavailable.
+    snapshot(){ npu-smi info >"$out/npu-${NODE_RANK:?}-$1.log" 2>&1 || true; }
+    snapshot before
+    trap 'snapshot after' EXIT
+fi
 # Build on each host; do not race on a shared filesystem.
 build="$out/build-${NODE_RANK:-0}"; bash "$d/build.sh" "$build" >"$out/build-${NODE_RANK:-0}.log" 2>&1
 launch=(--standalone --nproc-per-node=16)

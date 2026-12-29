@@ -1,0 +1,183 @@
+"""Post-process one EP64 case. Only device timestamps and PUT descriptors count as measurements."""
+from collections import defaultdict
+import csv
+import hashlib
+import json
+
+import numpy as np
+
+from pipeline_trace import GATEWAYS
+from routes import physical_ids, P
+
+
+def write_table(path, rows):
+    with path.open("w", newline="", encoding="utf-8-sig") as out:
+        writer=csv.DictWriter(out, fieldnames=rows[0].keys())
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def union(intervals):
+    result=[]
+    for a,b in sorted(intervals):
+        if not result or a>result[-1][1]:
+            result.append([a,b])
+        else:
+            result[-1][1]=max(b,result[-1][1])
+    return result
+
+
+def length(intervals):
+    return sum(b-a for a,b in union(intervals))
+
+
+def traffic_counts(ids):
+    # links[source, expert rank] counts each token only once at that destination.
+    dst=physical_ids(ids)//P
+    seen=np.zeros((64,ids.shape[1],64),dtype=bool)
+    seen[np.arange(64)[:,None,None],np.arange(ids.shape[1])[None,:,None],dst]=True
+    return seen.sum(1),seen.reshape(64,ids.shape[1],4,16).any(3).sum(1)
+
+
+def link_load(stage,rank,peer,bs,links,hosts):
+    # Compare the observed descriptor bytes with the independent route. Headers
+    # and 512-byte rounding follow GatewayLayout; one return record is H+64.
+    align=lambda n:(n+511)//512*512
+    packet=bs*(4096+4+2*8*4); record=4096+64
+    if stage=="DispatchRoCE":return int(hosts[rank,peer//16]),bs,packet,1
+    if stage=="DispatchUDMA":return int(links[rank%16::16,peer].sum()),4*bs,4*align(packet),1
+    if stage=="ReturnUDMA":return int(links[peer%16::16,rank].sum()),4*bs,4*bs*record,4
+    live=int(links[peer,16*(rank//16):16*(rank//16+1)].sum())
+    return live,live,align((bs+1)*4)+record*live,1
+
+
+def rank_trace(rank,events,bs,links,hosts):
+    groups=defaultdict(list); by_stage={}
+    cube=[]; net=[]; peer_wait=[]; barrier=[]
+    for e in events:
+        a=e["args"]; stage=a["stage"]; engine=a["engine"]
+        interval=(e["ts"],e["ts"]+e["dur"])
+        groups[(e["name"],engine)].append(e)
+        if stage in ("RoutedFC1","FC2") and engine=="AIC":cube.append(interval)
+        if e["cat"] in ("UDMA","RoCE"):net.append(interval)
+        if e["cat"]=="等待对端":peer_wait.append(interval)
+        if e["cat"]=="核间屏障":barrier.append(interval)
+        if "peer_rank" in a:by_stage[(stage,a["peer_rank"])]=e
+    stages=[]
+    for (name,engine),rows in groups.items():
+        slow=max(rows,key=lambda e:e["ts"]+e["dur"])
+        ends=[e["ts"]+e["dur"] for e in rows]
+        begin=min(e["ts"] for e in rows);end=max(ends)
+        stages.append({"rank":rank,"阶段":name,"阶段ID":slow["args"]["stage"],"引擎":engine,"轨道数":len(rows),
+            "首入us":begin,"末出us":end,"阶段跨度us":end-begin,
+            "单核耗时P50us":float(np.median([e["dur"] for e in rows])),"单核耗时Maxus":max(e["dur"] for e in rows),
+            "区间并集us":length((e["ts"],e["ts"]+e["dur"]) for e in rows),
+            "最晚结束核组":slow["args"]["group"],"结束拖尾(max-p50)us":end-float(np.median(ends))})
+    transfers=[]
+    for (stage,peer),e in by_stage.items():
+        if stage not in GATEWAYS or rank==peer:continue
+        a=e["args"]; size=a["data_bytes"]; dur=e["dur"]
+        live,slots,predicted,requests=link_load(stage,rank,peer,bs,links,hosts)
+        transfers.append({"发送rank":rank,"对端rank":peer,"阶段":stage,"传输":a["transport"],"QP":a["qp"],
+            "发起及quiet核组":a["group"],"AIV":a["engine"],"数据PUT数":requests,"数据请求B(设备)":size,
+            "提交标志B(协议)":32 if a["transport"]=="UDMA" else 4,"数据请求B(推导)":predicted,
+            "有效行(路由)":live,"发送行槽(协议)":slots,
+            "发送及quiet耗时us":dur,"等对端提交us":by_stage[("Wait"+stage,peer)]["dur"],
+            "请求字节/提交及quiet GB/s":size/(1000*dur) if dur else None})
+    # These intervals share this rank's time axis. Do not sum parallel core times.
+    c,n=length(cube),length(net)
+    overlap=max(0.,min(c,n,c+n-length(cube+net)))
+    first=min(e["ts"] for e in events);last=max(e["ts"]+e["dur"] for e in events)
+    return stages,transfers,{"打点首入us":first,"打点末出us":last,"打点跨度us":last-first,
+        "AIC投影区间us":c,"通信区间us":n,"投影通信重叠us":overlap,"未被投影覆盖通信us":n-overlap,
+        "等对端并集us":length(peer_wait),"混合核屏障并集us":length(barrier)}
+
+
+def write_case(folder,result):
+    bs=result["bs"]
+    ids=np.load(folder/"routes.npy",allow_pickle=False)
+    if ids.shape!=(64,bs,8) or hashlib.sha256(np.ascontiguousarray(ids,dtype="<i4").tobytes()).hexdigest()!=result["routing"]["route_sha256"]:
+        raise ValueError("Saved logical routes do not match the measured case")
+    links,hosts=traffic_counts(ids)
+    doc=json.loads((folder/"pipeline.json").read_text())
+    meta=doc["otherData"]; grouped=defaultdict(list)
+    for e in doc["traceEvents"]:
+        if e["ph"]=="X":grouped[e["args"]["rank"]].append(e)
+    details=sorted(result["ranks"],key=lambda p:p["rank"])
+    us=np.asarray([p["us"] for p in details]); maxima=us.max(0)
+    if us.shape!=(64,6) or not np.array_equal(maxima,result["max_rank_us"]):
+        raise ValueError("Native samples disagree with acceptance")
+    calls=[{"call":j+1,"retained":j>=3,"slowest_ranks":np.flatnonzero(us[:,j]==maxima[j]).tolist(),
+            "max_us":float(maxima[j]),"p50_us":float(np.median(us[:,j])),
+            "p95_us":float(np.percentile(us[:,j],95)),
+            "release_skew_us":details[0]["clock"][j][1]/meta["cycles_per_us"]} for j in range(6)]
+    ranks=[]; stages=[]; transfers=[]
+    for rank,p in enumerate(details):
+        st,tr,t=rank_trace(rank,grouped[rank],bs,links,hosts)
+        if len(tr)!=36:raise ValueError(f"EP64 rank {rank}: expected 36 directed non-self gateway phases, got {len(tr)}")
+        stages.extend(st); transfers.extend(tr)
+        rows=p["slot_rows"]; mtiles=sum((x+255)//256 for x in rows)
+        ranks.append({"rank":rank,"节点":rank//16,"卡":rank%16,
+            **{f"正式调用{j+1}us":x for j,x in enumerate(p["us"])},
+            "保留三次均值us":float(us[rank,3:].mean()),"实际专家行":sum(rows),
+            "活跃物理槽":sum(x>0 for x in rows),"最热槽行数":max(rows),"副本行":rows[-1],
+            "M块数(推导)":mtiles,"M块行填充率":sum(rows)/(256*mtiles) if mtiles else None,
+            "FC1输出块数(推导)":12*mtiles,"FC2输出块数(推导)":16*mtiles,
+            "对时误差界us":meta["clocks"][rank]["error_bound_cycles"]/meta["cycles_per_us"],**t})
+    write_table(folder/"ranks.csv",ranks)
+    write_table(folder/"stages.csv",stages)
+    write_table(folder/"links.csv",transfers)
+    bulk=lambda transport:sum(row["数据请求B(设备)"] for row in transfers if row["传输"]==transport)
+    byte_ok=all(x["数据请求B(设备)"]==x["数据请求B(推导)"] for x in transfers)
+    tail=max(ranks,key=lambda r:r["保留三次均值us"])
+    hotspot=max((s for s in stages if s["rank"]==tail["rank"] and not s["阶段ID"].startswith("Wait")),
+                key=lambda s:s["区间并集us"])
+    waiting=max((x for x in transfers if x["发送rank"]==tail["rank"]),key=lambda x:x["等对端提交us"])
+    summary={"BS":bs,"负载":result["load"],"明细目录":folder.name,"目标us":result["target_us"],"验收均值us":result["mean_us"],
+        "超目标us(负值为余量)":result["mean_us"]-result["target_us"],
+        "正式第4/5/6次最慢rank":" / ".join(",".join(map(str,c["slowest_ranks"])) for c in calls[3:]),
+        "保留均值最慢rank":tail["rank"],"该卡实际专家行":tail["实际专家行"],
+        "该正式慢卡最长非等待阶段":hotspot["阶段"]+"/"+hotspot["引擎"],"该阶段并集us":hotspot["区间并集us"],
+        "该正式慢卡最长对端等待":f"{waiting['阶段']}→rank{waiting['对端rank']}","该等待us":waiting["等对端提交us"],
+        "打点末出最晚rank":max(ranks,key=lambda r:r["打点末出us"])["rank"],
+        "该正式慢卡打点通信us":tail["通信区间us"],"该正式慢卡打点重叠us":tail["投影通信重叠us"],
+        "RoCE数据请求总MiB":bulk("RoCE")/2**20,"UDMA数据请求总MiB":bulk("UDMA")/2**20,
+        "打点放行偏差us":meta["release_skew_us"],"请求字节吻合":byte_ok,
+        "精度及路由有效":result["accuracy"] and result["routing_matches_device"] and result["trace_matches_plain"]
+                       and (result["load"]!="p99" or not result["routing"]["outside_bounds"])}
+    return calls,summary
+
+def node_info(library):
+    """One small provenance record per host, outside capture and profiling."""
+    import os
+    import platform
+    import subprocess
+    import sysconfig
+    from pathlib import Path
+    from importlib.metadata import version
+
+    def values(path):
+        if not path.is_file():return {}
+        return dict(line.split("=",1) for line in path.read_text().splitlines() if "=" in line)
+    root=Path(__file__).resolve().parents[3]
+    def git(*args):
+        proc=subprocess.run(["git","-C",str(root),*args],capture_output=True,text=True)
+        return proc.stdout.strip() if proc.returncode==0 else None
+    cann=Path(os.environ.get("ASCEND_HOME_PATH","/usr/local/Ascend/cann"))
+    toolkit=values(cann/(platform.machine()+"-linux")/"ascend_toolkit_install.info")
+    driver=values(Path("/usr/local/Ascend/driver/version.info"))
+    sdk=os.environ.get("SHMEM_ROOT")
+    pkg=Path(sysconfig.get_path("purelib"))/"deep_ep"
+    meta=Path(sdk)/"deepep-sdk.json" if sdk else pkg/"_build_info.json"
+    shmem=json.loads(meta.read_text()) if meta.is_file() else {}
+    if not sdk:shmem=shmem.get("shmem",{})
+    lib=(Path(sdk)/"lib" if sdk else pkg/".libs")/"libshmem.so"
+    return dict(host=platform.node(),rank_start=int(os.environ.get("RANK",0)),
+                git_commit=git("rev-parse","HEAD"),git_changes=git("status","--porcelain","--untracked-files=normal"),
+                fusion_library_sha256=hashlib.sha256(library.read_bytes()).hexdigest(),
+                torch=version("torch"),torch_npu=version("torch-npu"),cann=toolkit.get("version"),
+                cann_build=toolkit.get("innerversion"),driver=driver.get("Version"),
+                shmem_revision=shmem.get("revision"),shmem_build=shmem.get("build"),
+                shmem_library_sha256=hashlib.sha256(lib.read_bytes()).hexdigest() if lib.is_file() else None,
+                environment={k:os.environ.get(k) for k in ("ASCEND_RT_VISIBLE_DEVICES","HCCL_NPU_SOCKET_PORT_RANGE",
+                    "HCCL_HOST_SOCKET_PORT_RANGE","HCCL_OP_EXPANSION_MODE")})

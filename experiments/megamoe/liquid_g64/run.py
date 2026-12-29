@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import argparse
 import csv
 import ctypes as C
@@ -52,7 +53,8 @@ def timing(plan,forward,stream,x,s,out):
         on_trace_ready=profiler.tensorboard_trace_handler(str(out))) as prof:
         reference=aligned_replay(clock,graph,deadlines,stream)
         prof.step()
-    skews=clock.release_skews(reference,stamps.cpu().tolist())
+    local_releases=stamps.cpu().tolist()
+    skews=clock.release_skews(reference,local_releases)
     graph.reset()
     tables=list(out.rglob("kernel_details.csv"))
     if len(tables)!=1: raise RuntimeError(f"Expected one native kernel table, got {tables}")
@@ -61,10 +63,12 @@ def timing(plan,forward,stream,x,s,out):
     samples=[float(r["Duration(us)"]) for r in rows]
     if len(samples)!=6 or not all(t>0 and math.isfinite(t) for t in samples):
         raise RuntimeError(f"Expected six full fused calls: {samples}")
-    return dict(us=samples,clock=list(zip(reference,skews)))
+    return dict(us=samples,native_kernel=rows[0]["Name"],native_kernel_table=str(tables[0].relative_to(out.parent.parent)),
+                l2_flush_bytes=plan.flush_buffers[0].numel(),cycles_per_us=clock.cycles_per_us,clock=list(zip(reference,skews)),release_delay_us=[
+        (pair[1]+clock.offset_cycles-ref)/clock.cycles_per_us for pair,ref in zip(local_releases,reference)])
 
 
-def pipeline(plan,stream,x,s,idx,probs,w1,w2,smooth,y,out,load):
+def pipeline(plan,stream,x,s,idx,probs,w1,w2,smooth,y,out,load,pmu):
     from pipeline_trace import write_trace
     clock=plan.clock
     plan.lib.g64_trace_stages.restype=C.c_char_p
@@ -73,9 +77,17 @@ def pipeline(plan,stream,x,s,idx,probs,w1,w2,smooth,y,out,load):
     traced_y=torch.empty_like(y)
     launch=plan.prepare(x,s,idx,probs,w1,w2,smooth,traced_y,stamps=markers)
     graph,deadlines,stamps=prepared_graph(plan,launch,stream,x,s,1)
-    with torch.npu.stream(stream):
+    profile=nullcontext()
+    if pmu:
+        from torch_npu import profiler
+        profile=profiler.profile(activities=[profiler.ProfilerActivity.NPU],
+            experimental_config=profiler._ExperimentalConfig(profiler_level=profiler.ProfilerLevel.Level1,
+                aic_metrics=getattr(profiler.AiCMetrics,pmu),data_simplification=False),
+            on_trace_ready=profiler.tensorboard_trace_handler(str(out/f"pmu-{pmu}"/f"rank{plan.rank:02d}")))
+    with torch.npu.stream(stream),profile as prof:
         markers.zero_();traced_y.fill_(float('nan'))
         reference=aligned_replay(clock,graph,deadlines,stream)
+        if pmu:prof.step()
     released=stamps.cpu().tolist()
     skew=clock.release_skews(reference,released)[0]
     matches=torch.equal(traced_y,y)
@@ -116,6 +128,15 @@ def run(args):
     rank=dist.get_rank(); w=dist.get_world_size()
     out=args.out;out.mkdir(parents=True,exist_ok=True)
     plan=Plan(args.library,max(args.bs));dev=plan.device
+    if w==64:
+        from optimization import node_info
+        nodes=[None]*w
+        dist.all_gather_object(nodes,node_info(args.library) if rank%16==0 else None)
+        if rank==0:
+            manifest=dict(nodes=[n for n in nodes if n],bs=args.bs,loads=args.loads,ep=w,
+                H=H,I=I,topk=8,cores=plan.cores,accuracy_only=args.accuracy_only,pmu_requested=args.pmu,
+                calls_per_replay=6,retained_calls=[4,5,6],routes=str(args.routes) if args.routes else "synthetic:20261229")
+            (out/"run_manifest.json").write_text(json.dumps(manifest,indent=2))
     if rank==0:print("Peer windows ready",flush=True)
     torch.npu.matmul.allow_hf32=False
     r1,w1=make_pack(H,2*I,rank,dev,4177)
@@ -124,7 +145,7 @@ def run(args):
     smooth=with_replica(primary_smooth)
     stream=torch.npu.Stream()
     if not args.accuracy_only:init_timing(plan,args)
-    results=[]
+    results=[]; overview=[]
     for bs in args.bs:
         for name in args.loads:
             ids=generate(w,bs,name) if not (args.routes and name=="p99") else __import__('numpy').load(args.routes/f"ep{w}-bs{bs}.npy",allow_pickle=False)
@@ -156,7 +177,11 @@ def run(args):
                 per.update(timing(plan,forward,stream,x,s,out/f"bs{bs}-{name}"/f"rank{rank:02d}"))
                 if w==64:
                     per['trace_matches_plain']=pipeline(plan,stream,x,s,idx,probs,w1,w2,smooth,y,
-                                                       out/f"bs{bs}-{name}",name)
+                                                       out/f"bs{bs}-{name}",name,args.pmu)
+                    if args.pmu:
+                        pmu_dir=out/f"bs{bs}-{name}"/f"pmu-{args.pmu}"/f"rank{rank:02d}"
+                        per["pmu_native_tables"]=[str(t.relative_to(out)) for pat in ("kernel_details.csv","op_summary*.csv")
+                                                  for t in sorted(pmu_dir.rglob(pat))]
             details=[None]*w;dist.all_gather_object(details,per);graph.reset()
             acc=all(p["finite"] and p["different"]==0 for p in details)
             result=dict(ep=w,bs=bs,load=name,target_us=TARGET[bs],accuracy=acc,
@@ -178,10 +203,19 @@ def run(args):
                 result['pipeline_overview']=f"bs{bs}-{name}/pipeline.svg"
                 result['trace_matches_plain']=all(p['trace_matches_plain'] for p in details)
                 result['passed'] &= result['trace_matches_plain']
+            if w==64 and not args.accuracy_only and rank==0:
+                import numpy as np
+                from optimization import write_case,write_table
+                case=out/f"bs{bs}-{name}"
+                np.save(case/"routes.npy",ids,allow_pickle=False)
+                result["native_calls"],row=write_case(case,result)
+                if args.pmu:result["pmu_requested"]=args.pmu
+                result["gateway_bytes_match"]=row["请求字节吻合"]
+                overview.append(row);write_table(out/"optimization.csv",overview)
             results.append(result)
             if not rank:
                 (out/'results.json').write_text(json.dumps(results,indent=2,allow_nan=False))
-                print({k:v for k,v in result.items() if k not in ('ranks','routing')},flush=True)
+                print({k:v for k,v in result.items() if k not in ('ranks','routing','native_calls')},flush=True)
     plan.close()
     return all(r['passed'] for r in results)
 
@@ -192,7 +226,11 @@ if __name__=='__main__':
     p.add_argument('--bs',type=int,nargs='+',choices=TARGET,default=list(TARGET))
     p.add_argument('--loads',nargs='+',choices=['balanced','p99'],default=['balanced','p99'])
     p.add_argument('--routes',type=Path);p.add_argument('--accuracy-only',action='store_true')
-    a=p.parse_args();torch.npu.set_device(int(os.environ['LOCAL_RANK']));dist.init_process_group('hccl')
+    p.add_argument('--pmu',choices=['PipeUtilization','Memory','L2Cache'],help="One native PMU group on EP64 diagnostic replay only")
+    a=p.parse_args()
+    if a.pmu and (a.accuracy_only or int(os.environ['WORLD_SIZE'])!=64):
+        p.error("--pmu requires an EP64 performance run")
+    torch.npu.set_device(int(os.environ['LOCAL_RANK']));dist.init_process_group('hccl')
     try: ok=run(a)
     finally: dist.destroy_process_group()
     raise SystemExit(0 if ok else 1)

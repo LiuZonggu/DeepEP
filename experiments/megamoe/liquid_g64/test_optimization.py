@@ -1,0 +1,79 @@
+"""CPU fixtures for post-processing; no NPU timings or profiles are fabricated in run_all."""
+import csv
+import hashlib
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from optimization import traffic_counts,link_load,write_case
+from pipeline_trace import GATEWAYS
+
+
+def fixture(out,bs):
+    # Every token hits ranks 16,17,32, with five duplicate destination-rank hits.
+    ids=np.tile(np.array([160,161,162,163,170,171,320,321],np.int32),(64,bs,1))
+    np.save(out/"routes.npy",ids)
+    links,hosts=traffic_counts(ids)
+    events=[];ranks=[]
+    for rank in range(64):
+        def event(stage,kind,group,begin,dur,cat,**extra):
+            events.append(dict(ph="X",ts=begin,dur=dur,name=stage,cat=cat,
+                args=dict(stage=stage,rank=rank,engine=kind,group=group,**extra)))
+        event("RoutedFC1","AIC",0,1,6,"计算");event("RoutedFC1","AIC",1,3,5,"计算")
+        event("FC2","AIC",1,40,1,"计算");event("FoldBF16","AIV0",0,50,1+rank,"计算")
+        for i,(stage,(_,local)) in enumerate(GATEWAYS.items()):
+            for v in range(16 if local else 4):
+                peer=rank//16*16+v if local else v*16+rank%16
+                if peer==rank:continue
+                size=link_load(stage,rank,peer,bs,links,hosts)[2]
+                trans="UDMA" if local else "RoCE"
+                args=dict(peer_rank=peer,qp=0 if local else 1,transport=trans)
+                kind="AIV1" if v%2 else "AIV0"
+                event(stage,kind,v//2,4+i*8,3,trans,data_bytes=size,**args)
+                event("Wait"+stage,kind,v//2,7+i*8,1,"等待对端",**args)
+        ranks.append(dict(rank=rank,us=[10.,11.,12.,20. if rank in (0,2) else 10.,
+                                        18. if rank==0 else 12.,17. if rank==1 else 10.],
+                          slot_rows=[bs]*10+[0],clock=[[1000,30]]*6))
+    meta=dict(cycles_per_us=1000,release_skew_us=.03,clocks=[{"error_bound_cycles":20}]*64)
+    (out/"pipeline.json").write_text(json.dumps(dict(traceEvents=events,otherData=meta)))
+    return dict(bs=bs,load="balanced",target_us=70,mean_us=55/3,accuracy=True,routing_matches_device=True,
+                trace_matches_plain=True,max_rank_us=[10.,11.,12.,20.,18.,17.],ranks=ranks,
+                routing=dict(route_sha256=hashlib.sha256(ids.astype("<i4").tobytes()).hexdigest()))
+
+
+class Optimization(unittest.TestCase):
+    def test_distinct_token_rank_vs_distinct_token_host(self):
+        bs=4
+        x=np.tile(np.array([160,161,162,163,170,171,320,321],np.int32),(64,bs,1))
+        links,hosts=traffic_counts(x)
+        self.assertEqual((int(links[0,16]),int(links[0,17]),int(hosts[0,1])),(bs,bs,bs))
+        self.assertEqual(link_load("DispatchUDMA",16,17,bs,links,hosts)[0],4*bs)
+        self.assertEqual(link_load("ReturnRoCE",16,0,bs,links,hosts),(2*bs,2*bs,512+2*bs*4160,1))
+        self.assertEqual(link_load("ReturnRoCE",48,0,bs,links,hosts),(0,0,512,1))
+
+    def test_one_case_tables_and_independent_replays(self):
+        bs=4
+        with tempfile.TemporaryDirectory() as d:
+            out=Path(d);r=fixture(out,bs)
+            calls,summary=write_case(out,r)
+            self.assertEqual(calls[3]["slowest_ranks"],[0,2])
+            self.assertEqual(sum(c["retained"] for c in calls),3)
+            self.assertEqual(summary["保留均值最慢rank"],0);self.assertEqual(summary["打点末出最晚rank"],63)
+            def read(name):
+                with (out/name).open(encoding="utf-8-sig") as f:return list(csv.DictReader(f))
+            ranks=read("ranks.csv");links=read("links.csv")
+            self.assertEqual((len(ranks),len(links)),(64,64*36))
+            self.assertEqual(float(ranks[0]["AIC投影区间us"]),8)
+            self.assertEqual(float(ranks[0]["通信区间us"]),12)
+            self.assertEqual(float(ranks[0]["投影通信重叠us"]),3)
+            self.assertEqual(float(ranks[0]["未被投影覆盖通信us"]),9)
+            self.assertTrue(summary["请求字节吻合"])
+            doc=json.loads((out/"pipeline.json").read_text())
+            next(e for e in doc["traceEvents"] if e["args"]["stage"]=="ReturnRoCE")["args"]["data_bytes"]+=32
+            (out/"pipeline.json").write_text(json.dumps(doc))
+            self.assertFalse(write_case(out,r)[1]["请求字节吻合"])
+            r["routing"]["route_sha256"]="wrong"
+            with self.assertRaisesRegex(ValueError,"logical routes"):write_case(out,r)
