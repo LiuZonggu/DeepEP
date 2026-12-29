@@ -1,0 +1,26 @@
+#pragma once
+#include <cstdint>
+namespace G64 {
+constexpr unsigned H=4096, I=1536, K=8, E=40;
+struct Shape { uint32_t world, rank, bs, capacity, cores; };
+#ifdef __NPU_DEVICE__
+#define G64_HD __aicore__ inline
+#else
+#define G64_HD inline
+#endif
+G64_HD uint64_t align(uint64_t v) { return (v+511)/512*512; }
+struct Layout {
+    uint64_t ids, probs, inputs, returns, wire, bins, starts, rows, inverse, a1, s1, a2, s2, dots, scratch;
+    G64_HD explicit Layout(Shape c) {
+        uint64_t tokens=uint64_t(c.world)*c.capacity, hits=tokens*K;
+        ids=align((c.world+2*c.cores)*64); probs=ids+align(c.capacity*K*4);
+        inputs=probs+align(c.capacity*K*4); returns=inputs+tokens*(H+64);
+        wire=align(returns+tokens*(H+64));
+        bins=align(tokens*K*8); starts=bins+align(E*32*4); rows=starts+512;
+        inverse=rows+align(hits*8); a1=inverse+align(hits*4); s1=a1+hits*H;
+        a2=s1+align(hits*4); s2=a2+hits*I; dots=s2+align(hits*4);
+        scratch=dots+hits*H*4;
+    }
+};
+#undef G64_HD
+}

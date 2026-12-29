@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -eu
+d=$(cd "$(dirname "$0")" && pwd)
+o=${1:?provide an absolute output directory}; mkdir -p "$o"
+a=${ASCEND_HOME_PATH:-/usr/local/Ascend/cann}
+cc="$a/tools/bisheng_compiler/bin/bisheng"
+inc="$a/$(uname -m)-linux/asc/include"
+flags=(-O2 -std=c++17 -fPIC -xasc --npu-arch=dav-3510 --cce-auto-infer-kernel-type=false --cce-auto-sync=off -ffp-contract=off -I"$inc" -I"$a/include" -I"$a/pkg_inc" -I"$a/include/experiment/runtime" -I"$a/pkg_inc/runtime" -I"$a/compiler/tikcpp/tikcfw" -I"$a/compiler/tikcpp/tikcfw/impl" -I"$a/compiler/tikcpp/tikcfw/interface" -DASCENDC_API_VERSION=2100)
+"$cc" "${flags[@]}" -c "$d/kernel.cpp" -o "$o/kernel.o"
+"$cc" "${flags[@]}" -c "$d/acceptance_kernels.cpp" -o "$o/cache.o"
+g++ -std=c++17 -O2 -fPIC -I"$a/include" -c "$d/clock_mailbox.cpp" -o "$o/window.o"
+"$cc" -shared --cce-fatobj-link "$o/kernel.o" "$o/cache.o" "$o/window.o" -L"$a/lib64" -lruntime -lascendcl -lhccl -lstdc++ -o "$o/libliquid_g64.so"
