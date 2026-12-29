@@ -4,7 +4,9 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
-H, I, E, K = 4096, 1536, 40, 8
+from routes import E
+
+H, I, K = 4096, 1536, 8
 
 
 class Shape(C.Structure):
@@ -14,7 +16,7 @@ class Shape(C.Structure):
 def pack_weights(pack):
     e,n,half=pack.fused_weight.shape
     if e!=E+1 or half%128 or n%256:
-        raise ValueError("Expected 40 routed and one always-on expert and 256-aligned K/N")
+        raise ValueError("Expected 10 routed and one always-on expert and 256-aligned K/N")
     g=half//32
     w=pack.fused_weight.view(torch.uint8).reshape(e,g,n//256,256,32).transpose(1,2).contiguous()
     meta=torch.stack((pack.group_scale,pack.group_bias),-1).reshape(e,g,n//256,256,2).transpose(1,2).contiguous()

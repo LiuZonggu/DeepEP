@@ -1,7 +1,7 @@
 #pragma once
 #include <cstdint>
 namespace G64 {
-constexpr unsigned H=4096, I=1536, K=8, E=40;
+constexpr unsigned H=4096, I=1536, K=8, E=10;
 struct Shape { uint32_t world, rank, bs, capacity, cores; };
 #ifdef __NPU_DEVICE__
 #define G64_HD __aicore__ inline

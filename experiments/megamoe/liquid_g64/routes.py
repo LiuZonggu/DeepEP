@@ -14,7 +14,8 @@ def _allocate(total, weights):
 
 
 # MegaMoE_test.md, 2026-12-24: ten synthetic routing metrics.
-SCENE1_P99 = "g64-40-slots-p99"
+E = 10  # Routed slots per rank; the always-on expert never occupies a TopK slot.
+SCENE1_P99 = "g64-10-slots-p99"
 P99_LIMITS = {  # (target, inclusive lower, inclusive upper)
     "rank_peak_to_mean": (1.70, 1.70 * .95, 1.70 * 1.05),
     "peak_rank_hottest_slot_fraction": (.514, .514 * .95, .514 * 1.05),
@@ -37,20 +38,29 @@ def quotas(bs, world):
     # Four contiguous groups. These weights set the raw rank CV and group loads.
     loads = _allocate(world * 8 * bs, np.repeat([1.70, 1.30, 1.10, .86, 1.25, 1.03, .88, .78,
                                  1.21, 1., .78, .69, 1.12, .94, .78, .58],world//16))
-    counts = np.zeros((world, 40), dtype=np.int64)
-    hot_slots = _allocate(_top_fifth(counts.size), np.ones(world))
-    for rank, n in enumerate(loads):
-        head = round(n * (.514 if rank//(world//16) in (0, 4, 8) else .35))
-        counts[rank, 0] = head
-        hot = int(hot_slots[rank])
-        top = round(n * (.90 if rank == 0 else .872))
-        counts[rank, 1:hot] = _allocate(top - head, np.ones(hot - 1))
-        counts[rank, hot:] = _allocate(n - top, np.ones(40 - hot))
+    counts = np.zeros((world, E), dtype=np.int64)
+    # Ten slots give only two local top-20% slots. Vary the number of hot
+    # slots across ranks to fit both the local and global concentration gates.
+    group = world // 16
+    for i, rank in enumerate(np.argsort(-loads, kind="stable")):
+        n = int(loads[rank])
+        if i < 3*group:
+            head = round(n * .514)
+            top = [head, round(n * (.90 if rank == 0 else .98)) - head]
+        elif i < 9*group:
+            top = list(_allocate(round(n*.99), [.35, .33, .31]))
+        elif i < 13*group:
+            head = min(round(n*.485), (n-1)//2)
+            top = [head, head]
+        else:
+            top = []
+        counts[rank,:len(top)] = top
+        counts[rank,len(top):] = _allocate(n-sum(top), np.ones(E-len(top)))
     return counts
 
 
 def _deal_tokens(counts, bs, rng, affinity=1):
-    # Give this logical expert to distinct, least-filled tokens; neither source
+    # Give this logical expert to distinct, least-filled tokens; the source
     # rank is not assigned until whole rows are shuffled. Token lengths always differ by <= 1.
     world = len(counts)
     ids = np.empty((world * bs, 8), dtype=np.int64)
@@ -70,12 +80,12 @@ def _deal_tokens(counts, bs, rng, affinity=1):
         low = used == used.min()
         rows = np.flatnonzero(low)
         if n > len(rows):
-            rows = np.concatenate((rows, draw(np.flatnonzero(~low), n-len(rows), expert//40)))
+            rows = np.concatenate((rows, draw(np.flatnonzero(~low), n-len(rows), expert//E)))
         else:
-            rows = draw(rows,n,expert//40)
+            rows = draw(rows,n,expert//E)
         ids[rows, positions[rows, used[rows]]] = expert
         used[rows] += 1
-        seen[expert//40,rows] = True
+        seen[expert//E,rows] = True
     assert np.all(used == 8)
     return ids[rng.permutation(len(ids))].reshape(world, bs, 8)
 
@@ -83,7 +93,7 @@ def _deal_tokens(counts, bs, rng, affinity=1):
 def _peer_traffic(ids):
     world, bs, _ = ids.shape
     seen = np.zeros((world, bs, world), dtype=bool)
-    seen[np.arange(world)[:, None, None], np.arange(bs)[None, :, None], ids // 40] = True
+    seen[np.arange(world)[:, None, None], np.arange(bs)[None, :, None], ids // E] = True
     sends = seen.sum(axis=1)  # [source, destination], at most one per source token/destination
     groups = np.arange(world) // (world//4)
     cross = (sends * (groups[:, None] != groups[None, :])).sum(axis=0).reshape(4, -1).sum(axis=1)
@@ -98,12 +108,12 @@ def generate(world, bs, load, seed=20261229):
     if load == "balanced":
         slots=np.arange(world*bs*8).reshape(-1,8)
         dst=slots%world
-        labels=rng.permuted(np.tile(np.arange(40),(world,1)),axis=1)
-        ids=(dst*40+labels[dst,slots//world%40])[rng.permutation(world*bs)]
+        labels=rng.permuted(np.tile(np.arange(E),(world,1)),axis=1)
+        ids=(dst*E+labels[dst,slots//world%E])[rng.permutation(world*bs)]
         return ids.reshape(world,bs,8).astype(np.int32)
     counts=rng.permuted(quotas(bs,world),axis=1)
     for _ in range(16):
-        ids=_deal_tokens(counts,bs,rng,affinity=10 if world==64 else 1)
+        ids=_deal_tokens(counts,bs,rng,affinity=110 if world==64 else 4)
         if not measure(ids)["outside_bounds"]:
             return np.ascontiguousarray(ids,dtype=np.int32)
     raise ValueError(f"EP{world} BS{bs}: no P99 route passed all ten metrics")
@@ -132,17 +142,17 @@ def measure(all_ids):
     ids = np.asarray(all_ids, dtype=np.int64)
     if ids.ndim != 3 or ids.shape[0] not in (16,64) or ids.shape[2] != 8 or ids.shape[1] == 0:
         raise ValueError("Requires [EP16 or EP64, BS, 8] expert IDs")
-    if ids.min() < 0 or ids.max() >= ids.shape[0]*40 or np.any(np.diff(np.sort(ids, axis=2), axis=2) == 0):
+    if ids.min() < 0 or ids.max() >= ids.shape[0]*E or np.any(np.diff(np.sort(ids, axis=2), axis=2) == 0):
         raise ValueError("Routing requires eight distinct valid logical experts per token")
-    load = metrics(ids, 40)
+    load = metrics(ids, E)
     counts = np.asarray(load["expert_received_rows"])
     rows = counts.sum(axis=1)
     peak = load["peak_rank"]  # numpy.argmax picks the lowest rank on ties
-    local_top = int(np.sort(counts[peak])[-_top_fifth(40):].sum())
+    local_top = int(np.sort(counts[peak])[-_top_fifth(E):].sum())
     remote, cross = _peer_traffic(ids)
     load.update(profile=SCENE1_P99, raw_rows=ids.size, peak_rank_top20_rows=local_top,
                 remote_unique_sends=remote, cross_group_unique_receives=cross.tolist(),
-                global_top20_slot_fraction=float(np.sort(counts.ravel())[-_top_fifth(ids.shape[0]*40):].sum()/ids.size),
+                global_top20_slot_fraction=float(np.sort(counts.ravel())[-_top_fifth(ids.shape[0]*E):].sum()/ids.size),
                 rank_cv=float(rows.std()/rows.mean()), peak_rank_top20_slot_fraction=float(local_top/rows[peak]),
                 half_load_hot_rank_fraction=float(np.mean((rows > 0) & (2*counts.max(axis=1) >= rows))),
                 rank_hottest_slots_global_fraction=float(counts.max(axis=1).sum()/ids.size),

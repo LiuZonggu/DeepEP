@@ -13,7 +13,9 @@ class EP64Routes(unittest.TestCase):
                 with self.subTest(bs=bs, load=load):
                     ids = generate(64, bs, load)
                     self.assertEqual(ids.shape, (64, bs, 8))
+                    self.assertTrue(np.all((0 <= ids) & (ids < 640)))
                     stats = measure(ids)  # Also rejects duplicate and out-of-range TopK IDs.
+                    self.assertEqual(np.shape(stats["expert_received_rows"]), (64, 10))
                     self.assertEqual(stats["raw_rows"], 64 * bs * 8)
                     if load == "balanced":
                         self.assertEqual(stats["rank_received_rows"], [bs * 8] * 64)
