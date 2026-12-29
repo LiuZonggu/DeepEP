@@ -12,7 +12,7 @@ G64_HD uint64_t align(uint64_t v) { return (v+511)/512*512; }
 struct Layout {
     uint64_t ids, probs, inputs, returns, wire, bins, starts, rows, inverse, a1, s1, a2, s2, dots, scratch;
     G64_HD explicit Layout(Shape c) {
-        uint64_t tokens=uint64_t(c.world)*c.capacity, hits=tokens*K;
+        uint64_t tokens=uint64_t(c.world)*c.capacity, hits=tokens*K+c.capacity;
         ids=align((c.world+2*c.cores)*64); probs=ids+align(c.capacity*K*4);
         inputs=probs+align(c.capacity*K*4); returns=inputs+tokens*(H+64);
         wire=align(returns+tokens*(H+64));

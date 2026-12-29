@@ -96,7 +96,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void combine(__gm__ uint64_t* peer
     Simt::ThreadFence();
 }
 __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void fold(GM_ADDR wire,__gm__ int32_t* ids,
-    __gm__ bfloat16_t* y,Shape c,unsigned v){
+    __gm__ bfloat16_t* y,__gm__ int32_t* sharedDot,__gm__ float* sharedSF,__gm__ float* channels,Shape c,unsigned v){
     unsigned tid=Simt::GetThreadIdx<0>();
     for(unsigned i=v*T+tid;i<c.bs*H;i+=2*c.cores*T){
         unsigned tok=i/H,col=i%H; uint64_t mask=0;
@@ -106,6 +106,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void fold(GM_ADDR wire,__gm__ int3
             auto* p=wire+(uint64_t(r)*c.capacity+tok)*(H+64);
             sum+=float(((__gm__ int8_t*)p)[col])*(*(__gm__ float*)(p+H));
         }
+        sum+=bf((float(sharedDot[i])*channels[E*H+col])*sharedSF[tok]);
         y[i]=Simt::Cast<bfloat16_t,float,RoundMode::CAST_RINT>(sum);
     }
     Simt::ThreadFence();
@@ -139,25 +140,30 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
     SyncAll<true>();
     if(!v){unsigned total=0;for(unsigned e=0;e<E;++e){WriteGmBypassDCache(starts+e,total);
         for(unsigned s=0;s<Chunks;++s){unsigned j=e*Chunks+s,n=ReadGmBypassDCache(bins+j);
-            WriteGmBypassDCache(bins+j,total);total+=n;}} WriteGmBypassDCache(starts+E,total);}
+            WriteGmBypassDCache(bins+j,total);total+=n;}} WriteGmBypassDCache(starts+E,total); WriteGmBypassDCache(starts+E+1,total+c.bs);}
     SyncAll<true>(); Simt::VF_CALL<route<Chunks,true>>(Simt::Dim3{T},(__gm__ int32_t*)tmp,bins,pairs,inv,c,v);
     SyncAll<true>();unsigned nr=ReadGmBypassDCache(starts+E);
+    for(unsigned t=v;t<c.bs;t+=workers){
+        unsigned r=nr+t; WriteGmBypassDCache(pairs+2*r+1,E);
+        copyBytes(tmp+l.a1+uint64_t(r)*H,x+uint64_t(t)*H,H);
+        copyBytes(tmp+l.s1+4*r,xs+4*t,4);
+    }
     for(unsigned r=v;r<nr;r+=workers){unsigned tok=ReadGmBypassDCache(pairs+2*r)/K;
         auto* src=wire+l.inputs+(uint64_t(tok/c.bs)*c.capacity+tok%c.bs)*(H+64);
         copyBytes(tmp+l.a1+uint64_t(r)*H,src,H);copyBytes(tmp+l.s1+4*r,src+H,4);}
 #endif
-    SyncAll<false>(); Project<H,2*I>((__gm__ int8_t*)(tmp+l.a1),w1,m1,starts,dots,E,c.cores);
+    SyncAll<false>(); Project<H,2*I>((__gm__ int8_t*)(tmp+l.a1),w1,m1,starts,dots,E+1,c.cores);
     SyncAll<false>();
 #ifdef __DAV_C310_VEC__
     Simt::VF_CALL<activation>(Simt::Dim3{T},dots,pairs,(__gm__ float*)ch1,(__gm__ float*)(tmp+l.s1),
-        (__gm__ float*)smooth,(__gm__ int8_t*)(tmp+l.a2),(__gm__ float*)(tmp+l.s2),nr,v,workers);
+        (__gm__ float*)smooth,(__gm__ int8_t*)(tmp+l.a2),(__gm__ float*)(tmp+l.s2),nr+c.bs,v,workers);
 #endif
-    SyncAll<false>(); Project<I,H>((__gm__ int8_t*)(tmp+l.a2),w2,m2,starts,dots,E,c.cores);
+    SyncAll<false>(); Project<I,H>((__gm__ int8_t*)(tmp+l.a2),w2,m2,starts,dots,E+1,c.cores);
     SyncAll<false>();
 #ifdef __DAV_C310_VEC__
     Simt::VF_CALL<combine>(Simt::Dim3{T},peers,(__gm__ int32_t*)tmp,(__gm__ float*)(tmp+c.world*bytes),
         inv,dots,(__gm__ float*)(tmp+l.s2),(__gm__ float*)ch2,l.returns,c,v);
-    rankBarrier(peers,c,v);Simt::VF_CALL<fold>(Simt::Dim3{T},wire+l.returns,(__gm__ int32_t*)ids,(__gm__ bfloat16_t*)y,c,v);
+    rankBarrier(peers,c,v);Simt::VF_CALL<fold>(Simt::Dim3{T},wire+l.returns,(__gm__ int32_t*)ids,(__gm__ bfloat16_t*)y,dots+uint64_t(nr)*H,(__gm__ float*)(tmp+l.s2)+nr,(__gm__ float*)ch2,c,v);
 #endif
 #endif
 }

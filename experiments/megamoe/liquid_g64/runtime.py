@@ -1,0 +1,72 @@
+"""Static G64 forward for UBMEM EP groups; one plan per communication group."""
+import ctypes as C
+from pathlib import Path
+import torch
+import torch.distributed as dist
+
+H, I, E, K = 4096, 1536, 40, 8
+
+
+class Shape(C.Structure):
+    _fields_ = [(f, C.c_uint32) for f in ("world", "rank", "bs", "capacity", "cores")]
+
+
+def pack_weights(pack):
+    e,n,half=pack.fused_weight.shape
+    if e!=E+1 or half%128 or n%256:
+        raise ValueError("Expected 40 routed and one always-on expert and 256-aligned K/N")
+    g=half//32
+    w=pack.fused_weight.view(torch.uint8).reshape(e,g,n//256,256,32).transpose(1,2).contiguous()
+    meta=torch.stack((pack.group_scale,pack.group_bias),-1).reshape(e,g,n//256,256,2).transpose(1,2).contiguous()
+    return w,meta,pack.channel_scale.contiguous()
+
+
+class Plan:
+    def __init__(self,library,capacity=512):
+        self.group=dist.group.WORLD
+        self.rank,self.world=dist.get_rank(),dist.get_world_size()
+        if self.world not in (16,64) or not 1<=capacity<=512:
+            raise ValueError("Requires EP16 or EP64, capacity 1..512")
+        self.device=torch.device("npu",torch.npu.current_device())
+        self.capacity,self.cores=capacity,28
+        self.lib=C.CDLL(str(Path(library).resolve(strict=True)))
+        self.lib.g64_sizes.argtypes=[Shape,C.POINTER(C.c_uint64),C.POINTER(C.c_uint64)]
+        self.lib.g64_sizes.restype=None
+        self.lib.g64_window_create.argtypes=[C.c_char_p,C.c_uint32,C.c_uint32,C.POINTER(C.c_uint64),C.c_uint64]
+        self.lib.g64_forward.argtypes=[C.c_void_p,C.POINTER(C.c_void_p),Shape]
+        self.lib.g64_forward.restype=None
+        wire,scratch=C.c_uint64(),C.c_uint64()
+        self.lib.g64_sizes(self.shape(capacity),C.byref(wire),C.byref(scratch))
+        self.scratch=torch.empty(scratch.value,dtype=torch.uint8,device=self.device)
+        ptrs=(C.c_uint64*self.world)()
+        name=self.group._get_backend(self.device).get_hccl_comm_name(self.rank)
+        rc=self.lib.g64_window_create(name.encode(),self.rank,self.world,ptrs,wire.value)
+        if rc or not all(ptrs):
+            raise RuntimeError(f"EP{self.world} requires UBMEM to every peer; window setup rc={rc}")
+        self.peers=torch.tensor(list(ptrs),dtype=torch.int64,device=self.device)
+        dist.barrier()
+
+    def shape(self,bs):
+        return Shape(self.world,self.rank,bs,self.capacity,self.cores)
+
+    def prepare(self,x,scale,ids,probs,w1,w2,smooth,y):
+        bs=x.size(0)
+        if not 1<=bs<=self.capacity:
+            raise ValueError("Invalid batch size")
+        tensors=[x,scale,ids,probs,*w1,*w2,smooth,y]
+        shapes=[(bs,H),(bs,1),(bs,K),(bs,K)]
+        for k,n in ((H,2*I),(I,H)):
+            shapes += [(E+1,n//256,k//64,256,32),(E+1,n//256,k//64,256,2),(E+1,n)]
+        shapes += [(E+1,I),(bs,H)]
+        types=[torch.int8,torch.float32,torch.int32,torch.float32,
+               *([torch.uint8,torch.uint8,torch.float32]*2),torch.float32,torch.bfloat16]
+        for t,s,d in zip(tensors,shapes,types,strict=True):
+            if tuple(t.shape)!=s or t.dtype!=d or t.device!=self.device or not t.is_contiguous():
+                raise ValueError(f"Expected contiguous {d} {s} on {self.device}, got {t.shape}, {t.dtype}, {t.device}")
+        buffers=[self.peers,self.scratch,*tensors]
+        args=(C.c_void_p*len(buffers))(*(t.data_ptr() for t in buffers))
+        shape=self.shape(bs)
+        def forward():
+            _=buffers  # Keep all raw pointer owners alive through graph replay.
+            self.lib.g64_forward(torch.npu.current_stream().npu_stream,args,shape)
+        return forward
