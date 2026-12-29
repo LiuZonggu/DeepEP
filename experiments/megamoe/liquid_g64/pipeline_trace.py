@@ -8,10 +8,10 @@ import numpy as np
 # Gateway fields: dispatch/return, and the actual transport used by the owning AIV.
 GATEWAYS = {"DispatchRoCE": ("Dispatch", False), "DispatchUDMA": ("Dispatch", True),
             "ReturnUDMA": ("Combine", True), "ReturnRoCE": ("Combine", False)}
-LABELS = {"SharedFC1":"常开专家 FC1", "Publish":"Dispatch 输入打包", "ReadMetadata":"读取路由元数据",
+LABELS = {"Publish":"Dispatch 输入打包", "ReadMetadata":"读取路由元数据",
           "BuildRoutes":"路由计数 / 前缀和 / 建表", "GatherRows":"收集专家输入行", "RoutedFC1":"路由专家 FC1",
-          "SwiGLUQuant":"SwiGLU + INT8 量化", "FC2":"FC2（含常开专家）", "CombineQuant":"卡内加权 + INT8 量化",
-          "ReturnDirectory":"回传目录", "PackReturn":"回传行打包", "FoldBF16":"按 rank 归并 + 常开结果 → BF16",
+          "SwiGLUQuant":"SwiGLU + INT8 量化", "FC2":"FC2", "CombineQuant":"卡内加权 + INT8 量化",
+          "ReturnDirectory":"回传目录", "PackReturn":"回传行打包", "FoldBF16":"按执行 rank 归并 → BF16",
           "WaitDispatch":"等待 Dispatch 就绪", "WaitFC1":"等待 FC1 完成",
           "WaitActivation":"等待激活完成", "WaitFC2":"等待 FC2 完成"}
 COLORS = {"计算":"#126c87", "路由与搬运":"#778596", "RoCE":"#db7720", "UDMA":"#36966e",
@@ -34,7 +34,7 @@ def describe(stage, rank, lane):
         if peer!=rank:args["qp"]=0 if local else 1
         return f"{phase} · {transport} · {op}", "等待对端" if stage!=gate else transport, args
     name=LABELS[stage]
-    if stage in ("SharedFC1","RoutedFC1","FC2"):
+    if stage in ("RoutedFC1","FC2"):
         return name+(" · Cube" if sub==0 else " · W4 解码 / 供数"),"计算",{}
     if stage.startswith("Wait"):return name,"核间屏障",{}
     return name,("计算" if stage in ("SwiGLUQuant","CombineQuant","FoldBF16") else "路由与搬运"),{}

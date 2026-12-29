@@ -8,7 +8,7 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 import torch_npu
-from runtime import Plan,E,H,I
+from runtime import Plan,E,H,I,with_replica
 from routes import TARGET,generate,measure
 from check import make_pack,all_inputs,expected
 
@@ -120,7 +120,8 @@ def run(args):
     torch.npu.matmul.allow_hf32=False
     r1,w1=make_pack(H,2*I,rank,dev,4177)
     r2,w2=make_pack(I,H,rank,dev,6521)
-    smooth=(.5+(torch.arange(E+1)[:,None]*3+torch.arange(I)[None,:]+rank).remainder(23).float()/24).to(dev)
+    primary_smooth=(.5+(torch.arange(E)[:,None]*3+torch.arange(I)[None,:]+rank).remainder(23).float()/24).to(dev)
+    smooth=with_replica(primary_smooth)
     stream=torch.npu.Stream()
     if not args.accuracy_only:init_timing(plan,args)
     results=[]
@@ -137,15 +138,18 @@ def run(args):
             x,s,idx,probs=(v[rank].contiguous() for v in inputs)
             y=torch.empty((bs,H),dtype=torch.bfloat16,device=dev)
             forward=plan.prepare(x,s,idx,probs,w1,w2,smooth,y)
-            ref=expected(inputs,r1,r2,smooth,rank)
+            ref=expected(inputs,r1,r2,primary_smooth,rank)
             dist.barrier()
             if rank==0:print(f"Golden ready: BS{bs} {name}",flush=True)
             forward();torch.npu.synchronize()
             graph=torch.npu.NPUGraph()
             with torch.npu.graph(graph,stream=stream):forward()
             y.fill_(float('nan'));torch.npu.synchronize();graph.replay();torch.npu.synchronize()
+            starts=plan.slot_starts.cpu().tolist()
+            slot_rows=[end-start for start,end in zip(starts,starts[1:])]
             delta=y.float()-ref.float()
-            per=dict(rank=rank,different=int((y!=ref).sum()),max_abs=float(delta.abs().max()),
+            per=dict(rank=rank,slot_rows=slot_rows,rows_match=starts[0]==0 and slot_rows==metrics["expert_received_rows"][rank],
+                     different=int((y!=ref).sum()),max_abs=float(delta.abs().max()),
                      rel_rmse=float(delta.norm()/ref.float().norm().clamp_min(1e-30)),
                      finite=bool(y.isfinite().all() and ref.isfinite().all()))
             if not args.accuracy_only:
@@ -164,8 +168,11 @@ def run(args):
                     for j,t in enumerate(times):
                         print(f"EP{w} BS{bs} {name} call {j+1}: max_rank={t:.3f} us "
                               f"({'retained' if j>=3 else 'warmup'})",flush=True)
+            result["expert_rows"]=sum(sum(p["slot_rows"]) for p in details)
+            result["replica_rows"]=sum(p["slot_rows"][-1] for p in details)
+            result["routing_matches_device"]=all(p["rows_match"] for p in details) and result["expert_rows"]==w*bs*8
             result['target_met']=(result['mean_us']<=TARGET[bs]) if w==64 and not args.accuracy_only else None
-            result['passed']=acc and (name!='p99' or not metrics['outside_bounds']) and result['target_met'] is not False
+            result['passed']=acc and result['routing_matches_device'] and (name!='p99' or not metrics['outside_bounds']) and result['target_met'] is not False
             if 'trace_matches_plain' in per:
                 result['pipeline_trace']=f"bs{bs}-{name}/pipeline.json"
                 result['pipeline_overview']=f"bs{bs}-{name}/pipeline.svg"

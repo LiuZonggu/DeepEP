@@ -1,7 +1,17 @@
 #pragma once
 #include <cstdint>
 namespace G64 {
-constexpr unsigned H=4096, I=1536, K=8, E=10;
+constexpr unsigned H=4096, I=1536, K=8, E=10, P=E+1;
+// Slot E duplicates the paired rank's logical slot zero. Publish exactly one
+// destination per hit. The original TopK position and probability never change.
+#ifdef __DAV_C310_VEC__
+__simt_callee__
+#endif
+inline int physicalId(int logical,unsigned source,unsigned world){
+    if(unsigned(logical)>=world*E)return -1;
+    if(unsigned(logical)==(source^1U)*E)return source*P+E;
+    return (unsigned(logical)/E)*P+unsigned(logical)%E;
+}
 struct Shape { uint32_t world, rank, bs, capacity, cores; };
 #ifdef __NPU_DEVICE__
 #define G64_HD __aicore__ inline
@@ -12,16 +22,16 @@ G64_HD uint64_t align(uint64_t v) { return (v+511)/512*512; }
 struct Layout {
     uint64_t ids, probs, inputs, returns, wire, bins, starts, rows, inverse, a1, s1, a2, s2, dots, staged, scratch;
     G64_HD explicit Layout(Shape c) {
-        uint64_t tokens=uint64_t(c.world)*c.capacity, hits=tokens*K+c.capacity;
+        uint64_t tokens=uint64_t(c.world)*c.capacity, hits=tokens*K;
         ids=align((c.world+2*c.cores)*64); probs=ids+align(c.capacity*K*4);
         inputs=probs+align(c.capacity*K*4); returns=inputs+tokens*(H+64);
         wire=align(returns+tokens*(H+64));
-        bins=align(tokens*K*8); starts=bins+align(E*32*4); rows=starts+512;
+        bins=align(tokens*K*8); starts=bins+align(P*32*4); rows=starts+512;
         inverse=rows+align(hits*8); a1=inverse+align(hits*4); s1=a1+hits*H;
         a2=s1+align(hits*4); s2=a2+hits*I; dots=s2+align(hits*4);
         staged=dots+hits*H*4;
         // A token can hit a given expert only once in its distinct TopK.
-        scratch=staged+E*((tokens+31)/32)*32*sizeof(uint32_t);
+        scratch=staged+P*((tokens+31)/32)*32*sizeof(uint32_t);
     }
 };
 struct GatewayLayout {

@@ -14,14 +14,27 @@ class Shape(C.Structure):
     _fields_ = [(f, C.c_uint32) for f in ("world", "rank", "bs", "capacity", "cores")]
 
 
+def exchange_partner(tensor):
+    rank=dist.get_rank();peer=rank^1
+    received=torch.empty_like(tensor)
+    ops=[dist.P2POp(dist.isend,tensor,peer),dist.P2POp(dist.irecv,received,peer)]
+    for work in dist.batch_isend_irecv(ops if rank%2==0 else ops[::-1]):work.wait()
+    return received
+
+
+def with_replica(primary):
+    """Materialize the paired rank's slot zero once, outside forward/capture."""
+    return torch.cat((primary,exchange_partner(primary[:1].contiguous())))
+
+
 def pack_weights(pack):
     e,n,half=pack.fused_weight.shape
-    if e!=E+1 or half%128 or n%256:
-        raise ValueError("Expected 10 routed and one always-on expert and 256-aligned K/N")
+    if e!=E or half%128 or n%256:
+        raise ValueError("Expected 10 primary experts and 256-aligned K/N")
     g=half//32
     w=pack.fused_weight.view(torch.uint8).reshape(e,g,n//256,256,32).transpose(1,2).contiguous()
     meta=torch.stack((pack.group_scale,pack.group_bias),-1).reshape(e,g,n//256,256,2).transpose(1,2).contiguous()
-    return w,meta,pack.channel_scale.contiguous()
+    return tuple(with_replica(t) for t in (w,meta,pack.channel_scale.contiguous()))
 
 
 class Plan:
@@ -41,6 +54,10 @@ class Plan:
         wire,scratch=C.c_uint64(),C.c_uint64()
         self.lib.g64_sizes(self.shape(capacity),C.byref(wire),C.byref(scratch))
         self.scratch=torch.empty(scratch.value,dtype=torch.uint8,device=self.device)
+        self.lib.g64_starts_offset.argtypes=[Shape]
+        self.lib.g64_starts_offset.restype=C.c_uint64
+        off=self.lib.g64_starts_offset(self.shape(capacity))
+        self.slot_starts=self.scratch[off:off+4*(E+2)].view(torch.int32)
         self.gateway=self.mailbox=0
         if self.world==64:
             boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip()

@@ -4,8 +4,7 @@
 namespace G64 {
 // One invocation per slot and hardware lane. The host obtains the ABI names
 // from the same list; no tile-sized buffer and no timestamps in the normal kernel.
-#define G64_STAGE_LIST(X) X(SharedFC1) \
-    X(Publish) \
+#define G64_STAGE_LIST(X) X(Publish) \
     X(DispatchRoCE) \
     X(DispatchUDMA) \
     X(ReturnUDMA) \

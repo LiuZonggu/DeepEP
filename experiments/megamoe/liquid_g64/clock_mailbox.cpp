@@ -111,3 +111,6 @@ extern "C" int32_t spot_clock_mailbox_create(const char* name, uint32_t rank, ui
 
 #include "layout.hpp"
 extern "C" void g64_sizes(G64::Shape c,uint64_t* wire,uint64_t* scratch){G64::Layout l(c);*wire=l.wire;*scratch=l.scratch;}
+
+// Off the timed path: the acceptance runner reads the actual GMM bucket boundaries.
+extern "C" uint64_t g64_starts_offset(G64::Shape c){return G64::Layout(c).starts;}

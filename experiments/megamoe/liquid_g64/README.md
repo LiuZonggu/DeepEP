@@ -1,12 +1,14 @@
 # EP64 LiquidGEMM MegaMoE 验收
 
-目标为四机 950UBX，每机 16 个连续 rank。EP64 在同一静态融合核内使用机内 UDMA 和同号卡间 HNS_1825 RoCE；EP16 冒烟走 HCCL UBMEM。每个 rank 处理 BS 个 token，TopK=8、H=4096、I=1536。每卡有 10 个路由专家（EP64 共 640 个，路由 ID 为 0～639），另有 1 个本地常开专家：后者处理本卡的每个 token，不占 TopK 槽、不过网络，FC2 的 BF16 结果在跨 rank FP32 归并后加一次，最后转 BF16。TopK 命中的路由专家结果先按本地专家顺序加权，再按 token 量化发回；源卡按目的 rank 升序反量化累加。
+目标为四机 950UBX，每机 16 个连续 rank。EP64 在同一静态融合核内使用机内 UDMA 和同号卡间 HNS_1825 RoCE；EP16 冒烟走 HCCL UBMEM。每个 rank 处理 BS 个 token，TopK=8、H=4096、I=1536。EP64 有 640 个逻辑专家（ID 0～639）、704 个物理槽。每个 token 的 8 个逻辑专家各执行一次，沿用原 TopK 位置及权重。卡内按实际执行槽顺序以 FP32 加权预归并，发送 INT8 和 perToken FP32 scale，源卡按执行 rank 升序还原并归并为 BF16。
+
+**副本放置。** 每卡的槽 0～9 是本卡的原件；槽 10 从同机相邻卡（`rank ^ 1`）复制其槽 0，包括 FC1/FC2 的 W4 权重、G64 scale/bias、通道 scale 和 FC2 Smooth。FC1 Smooth 仍全专家共享。副本只在源卡本地命中时替代原件：例如逻辑专家 10 的原件是 rank 1 的槽 0，rank 0 的 token 命中它时只执行 rank 0 的槽 10，其他来源只执行原件。外部路由文件始终填逻辑 ID；逻辑到物理槽的选择在融合核 Dispatch 内完成。
 
 | 每卡 BS | 4 | 10 | 60 | 448 | 512 |
 |---|---:|---:|---:|---:|---:|
 | EP64 完整融合调用目标（µs） | 70 | 130 | 150 | 338 | 348 |
 
-小 BS（4、10）用独立模板，按专家扫描并直接建立逆映射；BS60、448、512 按源 token 切成 32 片，一次统计并保留每条命中的原始位置。常开专家 FC1 在小/大模板分别用 6/8 对核，与其余向量核发布输入重叠。EP64 输入由同号卡跨机交换，再在机内分发；回传先汇集到同号网关，保留各专家 rank 的 INT8 数据和 FP32 scale，没有在网关提前做跨 rank 加法。机内回传先写固定槽，跨机回传按实际命中的目的 rank 去重，每个 token 附一项含行偏移和 rank 位图的目录，仅发送有效 INT8 行和 FP32 scale。最坏每台源网关每个 token 有 8 条返回行，未命中的主机只需目录。实际耗时须在四机实测。
+小 BS（4、10）用独立模板，按专家扫描并直接建立逆映射；BS60、448、512 按源 token 切成 32 片，一次统计并保留每条命中的原始位置。两种模板的 FC1/FC2 都只处理实际命中行，未命中的副本不参与计算。EP64 输入由同号卡跨机交换，再在机内分发；回传先汇集到同号网关，保留各专家 rank 的 INT8 数据和 FP32 scale，没有在网关提前做跨 rank 加法。机内回传先写固定槽，跨机回传按实际命中的目的 rank 去重，每个 token 附一项含行偏移和 rank 位图的目录，仅发送有效 INT8 行和 FP32 scale。最坏每台源网关每个 token 有 8 条返回行，未命中的主机只需目录。实际耗时须在四机实测。
 
 参考：[DeepGEMM low-latency 调度](https://github.com/deepseek-ai/DeepGEMM-Ascend/blob/fd5d22d/deep_gemm/include/deep_gemm/mega_moe.hpp)；[EP64 case4 网关协议](https://github.com/yunxing520/DeepEP/blob/3871871bb7bbe06fe6acdc88157c7981ce1eacab/experiments/megamoe/EP64_PIPELINE.md)。两者没有替代本用例的 G64 权重解码或黄金数值顺序。
 
@@ -19,17 +21,17 @@ NNODES=4 NODE_RANK="$NODE_RANK" MASTER_ADDR="$MASTER_ADDR" MASTER_PORT="$MASTER_
   "/root/workspace/megamoe-runs/$RUN_ID"
 ```
 
-脚本在节点内编译，所有 rank 共同跑完五个 BS × 均衡/P99，十组依次使用同一组卡。默认合成路由固定种子；也可用 `--routes 路径` 为每个 BS 提供 `ep64-bs4.npy` 等 INT32 数组（形状 `[64, BS, 8]`）。P99 验收按实际输入重新统计十项指标。只做精度检查可加 `--accuracy-only`。没有 EP64 时，在本目录执行 `python3.11 -m unittest test_routes`，可用 NumPy 检查十组路由。单机 16 卡可用 `NNODES=1` 冒烟，结果不用于裁决 EP64 性能。
+脚本在节点内编译，所有 rank 共同跑完五个 BS × 均衡/P99，十组依次使用同一组卡。默认合成路由固定种子；也可用 `--routes 路径` 为每个 BS 提供 `ep64-bs4.npy` 等 INT32 数组（形状 `[64, BS, 8]`）。P99 验收按改派后的 11 个物理槽和实际目的 rank 重新统计十项指标。只做精度检查可加 `--accuracy-only`。没有 EP64 时，在本目录执行 `python3.11 -m unittest test_routes`，可用 NumPy 检查十组路由。单机 16 卡可用 `NNODES=1` 冒烟，结果不用于裁决 EP64 性能。
 
-**精度与计时。** [golden](../../../golden/w4a8_g64_op_golden.py) 负责两层 G64 权重解码、GMM 和 perToken 量化；FC1 共享的 Smooth scale 在生成 INT8 输入时使用，FC2 按专家选择 Smooth scale。要求所有 rank 的 BF16 输出有限且与独立参考逐元素相等。路由分桶内的行序不参与规约顺序；每条命中按逆映射找到自己的 FC2 行。
+**精度与计时。** [golden](../../../golden/w4a8_g64_op_golden.py) 负责两层 G64 权重解码、GMM 和 perToken 量化；FC1 共享的 Smooth scale 在生成 INT8 输入时使用，FC2 按专家选择 Smooth scale。独立参考只用 10 份原件权重计算，再将改派命中的加权结果交给实际执行卡，在该卡预归并及量化。跨卡改派可能改变舍入，因此按实际执行卡对照 BF16，要求所有 rank 有限且逐元素相等。路由分桶内的行序不参与规约顺序；每条命中按逆映射找到自己的 FC2 行。
 
 性能图在同一 stream 上重复六次“无关数据填满 L2 → 预取 INT8 激活及 FP32 scale → 64 KiB NOP → A5 时钟放行 → 单次静态融合核”。先用设备端 ping-pong 校准各卡时钟（四机先校准机内 16 卡，再校准四台的首卡，将偏移换算到全局 rank 0），replay 前更新设备上的六个 deadline，并检查每次是否按时放行。用原生 profiler 的融合核时长，逐次取 64 个 rank 的最大值，舍弃同一 replay 的前三次，后三次取算术平均。不会从计时中扣除融合核内部的通信或全卡屏障。
 
-rank 0 写 `results.json`：`ranks[].us` 为逐卡原始值，`max_rank_us` 为逐次最大值，`mean_us` 对照目标；`different` 是全组不一致元素数，`routing` 含十项指标及路由摘要。各节点还有构建日志、控制台日志，以及每个 case、rank 的原生 profiling 目录。EP64 任一精度、P99 路由或性能门限未过，脚本最终返回非零。
+rank 0 写 `results.json`：`ranks[].us` 为逐卡原始值，`max_rank_us` 为逐次最大值，`mean_us` 对照目标；`different` 是全组不一致元素数，`routing` 含十项指标及路由摘要。另存每卡从设备读回的 11 槽 GMM 行数（`ranks[].slot_rows`）、全组 `expert_rows` 与 `replica_rows`；逐槽须与独立路由统计相同，全组须恰为 `EP × BS × 8`。用 `python3.11 -m unittest test_replica` 可在 CPU 两进程上检验权重拷贝、强制改派和未命中时的结果。各节点还有构建日志、控制台日志，以及每个 case、rank 的原生 profiling 目录。EP64 任一精度、P99 路由或性能门限未过，脚本最终返回非零。
 
 **EP64 核内流水 trace。** 默认性能测试每组做完原生 profiler 的六次调用后，用同一组输入、同样的清缓存和定时放行再做一次带打点的 aclGraph 回放。十组 case 分别出图，不用额外参数。`--accuracy-only` 和 EP16 冒烟不采流水。打点回放的 BF16 输出与普通核逐元素比较（`trace_matches_plain`），其耗时不计入 `mean_us` 或目标判定。
 
 - 在 **rank 0 所在机器** 打开 `<结果目录>/bs4-balanced/pipeline.svg`：无需工具，默认展示打点跨度最长的 rank；每组三行是 AIC、AIV0、AIV1，悬停可读时长。其他 BS、P99 在各自的 case 目录。
-- 将同目录 `pipeline.json` 拖入 [Perfetto](https://ui.perfetto.dev/)（Chrome Trace Event 格式），展开对应主机和 rank，可查看 64 个 rank × 84 条核轨道。无需汇集四机文件。每个网络区间带 `peer_rank`、传输类型及 QP，自拷单列；左侧输入打包与常开 FC1 是否重叠可直接对照。
+- 将同目录 `pipeline.json` 拖入 [Perfetto](https://ui.perfetto.dev/)（Chrome Trace Event 格式），展开对应主机和 rank，可查看 64 个 rank × 84 条核轨道。无需汇集四机文件。每个网络区间带 `peer_rank`、传输类型及 QP，自拷单列；可对照 Dispatch、实际路由的两层 GMM 和 Combine 的先后与等待。
 - 时间戳来自每个核的设备计数器。所有 rank 共用 rank 0 的放行时刻为零点，保留启动偏差；`otherData.clocks` 记录各卡偏移和校准误差界，`release_skew_us` 为实测放行偏差。跨卡差异接近校准误差时不宜判断先后。
 - 颜色表示所处阶段：GMM 的 AIC 轨道含矩阵计算及其依赖，AIV 轨道含解码供数；通信段含提交与本地完成，等对端标志、四处混合核屏障单独标记。阶段时长包含内部等待，空白表示未打点区间；这张图不等同于网卡传输或 Cube 指令级利用率。

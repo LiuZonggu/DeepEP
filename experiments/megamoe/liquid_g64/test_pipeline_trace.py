@@ -13,7 +13,7 @@ class PipelineTrace(unittest.TestCase):
     def test_shared_clock_and_actual_lanes(self):
         # Synthetic device counters only for testing the exporter. Rank 1 starts
         # two us late; normalizing each rank to its own first event would erase it.
-        names=["SharedFC1","Publish","RoutedFC1","FC2","DispatchRoCE","WaitDispatchRoCE"]
+        names=["WaitDispatch","Publish","RoutedFC1","FC2","DispatchRoCE","WaitDispatchRoCE"]
         stamps=np.zeros((2,84,len(names),2),np.int64)
         clocks=np.zeros((2,5),np.int64)
         ref=10**16  # Subtract as integers before converting to viewer microseconds.
@@ -34,8 +34,8 @@ class PipelineTrace(unittest.TestCase):
             events=[e for e in doc["traceEvents"] if e["ph"]=="X"]
             def pick(rank,stage,lane):
                 return next(e for e in events if (e["args"]["rank"],e["args"]["stage"],e["tid"])==(rank,stage,lane+1))
-            self.assertAlmostEqual(pick(1,"SharedFC1",0)["ts"]-pick(0,"SharedFC1",0)["ts"],2)
-            self.assertLess(pick(0,"Publish",19)["ts"],pick(0,"SharedFC1",0)["ts"]+1)
+            self.assertAlmostEqual(pick(1,"WaitDispatch",0)["ts"]-pick(0,"WaitDispatch",0)["ts"],2)
+            self.assertLess(pick(0,"Publish",19)["ts"],pick(0,"WaitDispatch",0)["ts"]+1)
             self.assertEqual(pick(1,"DispatchRoCE",2)["args"]["peer_rank"],17)
             self.assertEqual(pick(1,"WaitDispatchRoCE",2)["cat"],"等待对端")
             self.assertEqual(pick(0,"RoutedFC1",0)["dur"],1)

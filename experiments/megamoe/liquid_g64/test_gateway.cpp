@@ -8,6 +8,14 @@
 using namespace G64;
 using Memory=std::array<std::map<uint64_t,unsigned>,64>;
 int main(){
+    for(unsigned src=0;src<64;++src)for(int id=0;id<int(64*E);++id){
+        int dst=physicalId(id,src,64);
+        unsigned rank=dst/P,slot=dst%P;
+        unsigned logical=slot==E?(rank^1U)*E:rank*E+slot;
+        assert(logical==unsigned(id));
+        assert((slot==E)==(unsigned(id)==(src^1U)*E));
+        assert(slot!=E || rank==src);
+    }
     for(unsigned bs:{4U,10U,60U,448U,512U}){
         GatewayLayout l({64,0,bs,512,28});
         Memory memory;

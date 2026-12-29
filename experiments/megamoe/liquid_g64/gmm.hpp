@@ -157,11 +157,9 @@ __aicore__ inline void Consume(__gm__ int8_t* x, uint32_t k, uint32_t m, uint32_
 }
 #endif
 
-enum class Experts { Local, Routed, All };
-
-template<unsigned K, unsigned N, Experts Which>
+template<unsigned K, unsigned N>
 __aicore__ inline void Project(__gm__ int8_t* x, GM_ADDR w, GM_ADDR meta, __gm__ uint32_t* starts,
-                               __gm__ int32_t* dots, uint32_t experts, uint32_t cores, uint32_t localRows) {
+                               __gm__ int32_t* dots, uint32_t experts, uint32_t cores) {
 #if defined(__DAV_C310_VEC__) || defined(__DAV_C310_CUBE__)
     using namespace AscendC;
 #ifdef __DAV_C310_CUBE__
@@ -174,12 +172,10 @@ __aicore__ inline void Project(__gm__ int8_t* x, GM_ADDR w, GM_ADDR meta, __gm__
 #else
     for (uint32_t b=0; b<2; ++b) { SetFlag<HardEvent::V_MTE2>(b); SetFlag<HardEvent::MTE3_V>(b); }
 #endif
-    uint32_t task=GetBlockIdx()/GetTaskRation(), sequence=0, begin=localRows;
+    uint32_t task=GetBlockIdx()/GetTaskRation(), sequence=0, begin=0;
     constexpr uint32_t columns=N/tile;
-    // Physical row order is [local tokens, routed buckets]; weights retain [routed, local].
-    for (uint32_t e=(Which==Experts::Local?experts:0); e<experts+(Which!=Experts::Routed); ++e) {
-        if(e==experts)begin=0;
-        const uint32_t end=e==experts?localRows:ReadGmBypassDCache(starts+e+1);
+    for (uint32_t e=0; e<experts; ++e) {
+        const uint32_t end=ReadGmBypassDCache(starts+e+1);
         const uint32_t tasks=((end-begin+tile-1)/tile)*columns;
         for (;task<tasks;task+=cores) {
             const uint32_t row=begin+task/columns*tile, col=task%columns;
