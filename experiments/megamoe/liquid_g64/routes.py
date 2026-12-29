@@ -1,4 +1,4 @@
-"""Deterministic EP16 balanced and synthetic P99 routing for acceptance."""
+"""Deterministic EP16/EP64 balanced and synthetic P99 routing for acceptance."""
 import hashlib
 
 import numpy as np
@@ -13,7 +13,7 @@ def _allocate(total, weights):
     return counts
 
 
-# MegaMoE_test.md, 2026-12-24: synthetic ten synthetic routing metrics.
+# MegaMoE_test.md, 2026-12-24: ten synthetic routing metrics.
 SCENE1_P99 = "g64-40-slots-p99"
 P99_LIMITS = {  # (target, inclusive lower, inclusive upper)
     "rank_peak_to_mean": (1.70, 1.70 * .95, 1.70 * 1.05),
@@ -42,25 +42,27 @@ def quotas(bs, world):
     for rank, n in enumerate(loads):
         head = round(n * (.514 if rank//(world//16) in (0, 4, 8) else .35))
         counts[rank, 0] = head
-        if bs == 1 and rank != 0:
-            # With only 128 slots globally, preserve the cold singleton tail.
-            counts[rank, 1:1 + n - head] = 1
-        else:
-            hot = int(hot_slots[rank])
-            top = round(n * (.90 if rank == 0 else .872))
-            counts[rank, 1:hot] = _allocate(top - head, np.ones(hot - 1))
-            counts[rank, hot:] = _allocate(n - top, np.ones(40 - hot))
+        hot = int(hot_slots[rank])
+        top = round(n * (.90 if rank == 0 else .872))
+        counts[rank, 1:hot] = _allocate(top - head, np.ones(hot - 1))
+        counts[rank, hot:] = _allocate(n - top, np.ones(40 - hot))
     return counts
 
 
-def _deal_tokens(counts, bs, rng):
+def _deal_tokens(counts, bs, rng, affinity=1):
     # Give this logical expert to distinct, least-filled tokens; neither source
-    # rank nor destination rank is used. Token lengths always differ by <= 1.
+    # rank is not assigned until whole rows are shuffled. Token lengths always differ by <= 1.
     world = len(counts)
     ids = np.empty((world * bs, 8), dtype=np.int64)
     # Assign slot positions before dealing; a completed TopK row is never reordered.
     positions = rng.permuted(np.broadcast_to(np.arange(8), ids.shape), axis=1)
     used = np.zeros(len(ids), dtype=np.int64)
+    seen = np.zeros((world, len(ids)), dtype=bool)
+    def draw(pool, n, peer):
+        if affinity == 1: return rng.choice(pool, n, replace=False)
+        weights = 1. + (affinity-1)*seen[peer,pool]
+        return rng.choice(pool,n,replace=False,p=weights/weights.sum())
+
     for expert in np.argsort(-counts.ravel(), kind="stable"):
         n = counts.flat[expert]
         if not n:
@@ -68,11 +70,12 @@ def _deal_tokens(counts, bs, rng):
         low = used == used.min()
         rows = np.flatnonzero(low)
         if n > len(rows):
-            rows = np.concatenate((rows, rng.choice(np.flatnonzero(~low), n - len(rows), replace=False)))
+            rows = np.concatenate((rows, draw(np.flatnonzero(~low), n-len(rows), expert//40)))
         else:
-            rows = rng.choice(rows, n, replace=False)
+            rows = draw(rows,n,expert//40)
         ids[rows, positions[rows, used[rows]]] = expert
         used[rows] += 1
+        seen[expert//40,rows] = True
     assert np.all(used == 8)
     return ids[rng.permutation(len(ids))].reshape(world, bs, 8)
 
@@ -100,9 +103,10 @@ def generate(world, bs, load, seed=20261229):
         return ids.reshape(world,bs,8).astype(np.int32)
     counts=rng.permuted(quotas(bs,world),axis=1)
     for _ in range(16):
-        ids=_deal_tokens(counts,bs,rng)
-        if not measure(ids)["outside_bounds"]:break
-    return np.ascontiguousarray(ids,dtype=np.int32)
+        ids=_deal_tokens(counts,bs,rng,affinity=10 if world==64 else 1)
+        if not measure(ids)["outside_bounds"]:
+            return np.ascontiguousarray(ids,dtype=np.int32)
+    raise ValueError(f"EP{world} BS{bs}: no P99 route passed all ten metrics")
 
 
 def metrics(all_ids, experts):
