@@ -12,12 +12,16 @@ struct Gateway {
     GatewayLayout l;
     Shape c;
     unsigned v;
-    __aicore__ void exchange(unsigned phase,unsigned epoch) const {
+    template<bool Traced>
+    __aicore__ void exchange(unsigned phase,unsigned epoch,const StageTrace<Traced>& trace) const {
         using namespace AscendC;
         PipeBarrier<PIPE_ALL>(); DataSyncBarrier<MemDsbT::DDR>(); SyncAll<true>();
         const bool local=l.local(phase);
         const unsigned me=local?c.rank%16:c.rank/16;
         if(v<(local?16:4)){
+            const auto transfer=Stage(unsigned(Stage::DispatchRoCE)+phase);
+            const auto wait=Stage(unsigned(Stage::WaitDispatchRoCE)+phase);
+            trace.begin(transfer);
             const unsigned peer=l.peer(phase,c.rank,v);
             auto* ub=reinterpret_cast<__ubuf__ uint8_t*>(1024);
             for(unsigned h=0;h<(phase==2?4U:1U);++h){
@@ -38,10 +42,13 @@ struct Gateway {
                     aclshmemx_roce_qp_put_nbi<uint8_t>(sig,base,ub,4,peer,1,7);
                     aclshmemx_roce_qp_quiet<uint8_t>(peer,1,ub,7);
                 }
+                trace.end(transfer);
+                trace.begin(wait);
                 auto* flag=(__gm__ uint32_t*)(base+l.flags+(phase*16+v)*512);
                 const uint64_t start=GetSystemCycle();
                 while(ReadGmBypassDCache(flag)!=epoch){if(GetSystemCycle()-start>60000000000ULL)trap();}
-            }
+                trace.end(wait);
+            }else trace.end(transfer);
         }
         SyncAll<true>();
     }

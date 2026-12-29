@@ -1,5 +1,6 @@
 #include "gmm.hpp"
 #include "layout.hpp"
+#include "stage_trace.hpp"
 #include <simt_api/device_functions.h>
 #include <simt_api/device_sync_functions.h>
 
@@ -221,19 +222,22 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void fold(GM_ADDR wire,unsigned st
     Simt::ThreadFence();
 }
 #endif
-template<unsigned Chunks,bool Network>
+template<unsigned Chunks,bool Network,bool Traced=false>
 __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR tmp,GM_ADDR x,
     GM_ADDR xs,GM_ADDR ids,GM_ADDR probs,GM_ADDR w1,GM_ADDR m1,GM_ADDR ch1,GM_ADDR w2,GM_ADDR m2,
-    GM_ADDR ch2,GM_ADDR smooth,GM_ADDR y,Shape c){
+    GM_ADDR ch2,GM_ADDR smooth,GM_ADDR y,Shape c,GM_ADDR stamps){
 #ifdef __NPU_DEVICE__
     InitSocState(); Layout l(c);auto* peers=(__gm__ uint64_t*)peersAddr;
     auto* starts=(__gm__ uint32_t*)(tmp+l.starts);auto* pairs=(__gm__ uint32_t*)(tmp+l.rows);
     auto* dots=(__gm__ int32_t*)(tmp+l.dots);
+    const StageTrace<Traced> trace(stamps);
     // Local FC1 needs no peer data. Reserve paired Cube/AIV blocks for it
     // while the other AIVs publish this rank's dispatch packets.
     constexpr unsigned localCores=Chunks==1?6:8;
     if(GetBlockIdx()/GetTaskRation()<localCores){
+        trace.begin(Stage::SharedFC1);
         Project<H,2*I,Experts::Local>((__gm__ int8_t*)x,w1,m1,starts,dots,E,localCores,c.bs);
+        trace.end(Stage::SharedFC1);
     }
 #ifdef __DAV_C310_VEC__
     unsigned v=GetBlockIdx(),workers=2*c.cores;
@@ -245,6 +249,7 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
     }
     if(v>=2*localCores){
         const unsigned worker=v-2*localCores, active=workers-2*localCores;
+        if(worker<c.bs || worker<3)trace.begin(Stage::Publish);
         if constexpr(Network){
             auto* pkt=wire+gw.l.publish;
             if(worker==0)copyBytes(pkt+c.bs*(H+4),ids,bytes);
@@ -272,25 +277,31 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
                 copyBytes(dst,x+uint64_t(tok)*H,H);
                 WriteGmBypassDCache((__gm__ uint32_t*)(dst+H),ReadGmBypassDCache((__gm__ uint32_t*)xs+tok));}
         }
+        if(worker<c.bs || worker<3)trace.end(Stage::Publish);
     }
     if constexpr(Network){
         SyncAll<true>();epoch=ReadGmBypassDCache((__gm__ uint32_t*)wire);
-        gw.exchange(0,epoch);gw.exchange(1,epoch);
+        gw.exchange(0,epoch,trace);gw.exchange(1,epoch,trace);
+        trace.begin(Stage::ReadMetadata);
         for(unsigned p=v;p<c.world;p+=workers){
             auto* meta=wire+gw.l.inputs+gw.l.sourceSlot(p)*gw.l.inputStride+c.bs*(H+4);
             copyBytes(tmp+p*bytes,meta,bytes);copyBytes(tmp+(c.world+p)*bytes,meta+bytes,bytes);
         }
+        trace.end(Stage::ReadMetadata);
     }else{
         rankBarrier(peers,c,v);
         for(unsigned p=v;p<c.world;p+=workers){copyBytes(tmp+p*bytes,(GM_ADDR)peers[p]+l.ids,bytes);
             copyBytes(tmp+(c.world+p)*bytes,(GM_ADDR)peers[p]+l.probs,bytes);}
     }
     SyncAll<true>(); auto* bins=(__gm__ uint32_t*)(tmp+l.bins);auto* inv=(__gm__ uint32_t*)(tmp+l.inverse);
+    trace.begin(Stage::BuildRoutes);
     Simt::VF_CALL<route<Chunks,false>>(Simt::Dim3{T},(__gm__ int32_t*)tmp,bins,pairs,inv,(__gm__ uint32_t*)(tmp+l.staged),starts,c,v);
     SyncAll<true>();
     if(!v)Simt::VF_CALL<prefix<Chunks>>(Simt::Dim3{T},bins,starts,c.bs);
     SyncAll<true>(); Simt::VF_CALL<route<Chunks,true>>(Simt::Dim3{T},(__gm__ int32_t*)tmp,bins,pairs,inv,(__gm__ uint32_t*)(tmp+l.staged),starts,c,v);
-    SyncAll<true>();unsigned nr=ReadGmBypassDCache(starts+E);
+    SyncAll<true>();trace.end(Stage::BuildRoutes);
+    trace.begin(Stage::GatherRows);
+    unsigned nr=ReadGmBypassDCache(starts+E);
     for(unsigned r=c.bs+v;r<nr;r+=workers){unsigned tok=ReadGmBypassDCache(pairs+2*r)/K;
         if constexpr(Network){
             const unsigned p=tok/c.bs,t=tok%c.bs;
@@ -303,26 +314,40 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
                             :wire+l.inputs+(uint64_t(tok/c.bs)*c.capacity+tok%c.bs)*(H+64);
         copyBytes(tmp+l.a1+uint64_t(r)*H,src,H);
         WriteGmBypassDCache((__gm__ uint32_t*)(tmp+l.s1)+r,ReadGmBypassDCache((__gm__ uint32_t*)(src+H)));}
+    trace.end(Stage::GatherRows);
 #endif
-    SyncAll<false>(); Project<H,2*I,Experts::Routed>((__gm__ int8_t*)(tmp+l.a1),w1,m1,starts,dots,E,c.cores,c.bs);
-    SyncAll<false>();
+    trace.begin(Stage::WaitDispatch);SyncAll<false>();trace.end(Stage::WaitDispatch);
+    trace.begin(Stage::RoutedFC1);
+    Project<H,2*I,Experts::Routed>((__gm__ int8_t*)(tmp+l.a1),w1,m1,starts,dots,E,c.cores,c.bs);
+    trace.end(Stage::RoutedFC1);
+    trace.begin(Stage::WaitFC1);SyncAll<false>();trace.end(Stage::WaitFC1);
 #ifdef __DAV_C310_VEC__
+    trace.begin(Stage::SwiGLUQuant);
     Simt::VF_CALL<activation>(Simt::Dim3{T},dots,pairs,(__gm__ float*)ch1,(__gm__ float*)(tmp+l.s1),
         (__gm__ float*)smooth,(__gm__ int8_t*)(tmp+l.a2),(__gm__ float*)(tmp+l.s2),nr,v,workers);
+    trace.end(Stage::SwiGLUQuant);
 #endif
-    SyncAll<false>(); Project<I,H,Experts::All>((__gm__ int8_t*)(tmp+l.a2),w2,m2,starts,dots,E,c.cores,c.bs);
-    SyncAll<false>();
+    trace.begin(Stage::WaitActivation);SyncAll<false>();trace.end(Stage::WaitActivation);
+    trace.begin(Stage::FC2);
+    Project<I,H,Experts::All>((__gm__ int8_t*)(tmp+l.a2),w2,m2,starts,dots,E,c.cores,c.bs);
+    trace.end(Stage::FC2);
+    trace.begin(Stage::WaitFC2);SyncAll<false>();trace.end(Stage::WaitFC2);
 #ifdef __DAV_C310_VEC__
+    trace.begin(Stage::CombineQuant);
     Simt::VF_CALL<combine<Network>>(Simt::Dim3{T},peers,(__gm__ int32_t*)tmp,(__gm__ float*)(tmp+c.world*bytes),
         inv,dots,(__gm__ float*)(tmp+l.s2),(__gm__ float*)ch2,Network?gw.l.send:l.returns,gw.l.returnStride,c,v);
+    trace.end(Stage::CombineQuant);
     if constexpr(Network){
-        gw.exchange(2,epoch);
+        gw.exchange(2,epoch,trace);
         if(v<4){
+            trace.begin(Stage::ReturnDirectory);
             const unsigned source=v*16+c.rank%16;
             auto* dir=(__gm__ uint32_t*)(wire+gw.l.send+v*gw.l.packedStride);
             Simt::VF_CALL<returnDirectory>(Simt::Dim3{T},(__gm__ int32_t*)tmp+source*c.bs*K,dir,c.bs,c.rank/16);
+            trace.end(Stage::ReturnDirectory);
         }
         SyncAll<true>();
+        trace.begin(Stage::PackReturn);
         for(unsigned j=v;j<4*c.bs;j+=workers){
             const unsigned h=j/c.bs,t=j%c.bs;
             auto* pkt=wire+gw.l.send+h*gw.l.packedStride;
@@ -332,19 +357,29 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
                 copyBytes(pkt+gw.l.header+(row++)*(H+64),
                     wire+gw.l.hostReturns+(h*16+lane)*gw.l.returnStride+t*(H+64),H+64);
         }
-        gw.exchange(3,epoch);
+        trace.end(Stage::PackReturn);
+        gw.exchange(3,epoch,trace);
     }else rankBarrier(peers,c,v);
+    trace.begin(Stage::FoldBF16);
     Simt::VF_CALL<fold<Network>>(Simt::Dim3{T},wire+(Network?gw.l.returns:l.returns),Network?gw.l.packedStride:c.capacity*(H+64),gw.l.header,(__gm__ int32_t*)ids,(__gm__ bfloat16_t*)y,dots,(__gm__ float*)(tmp+l.s2),(__gm__ float*)ch2,c,v);
+    trace.end(Stage::FoldBF16);
 #endif
 #endif
 }
 }
+#define G64_ARGS p[0],p[1],p[2],p[3],p[4],p[5],p[6],p[7],p[8],p[9],p[10],p[11],p[12],p[13],c
 extern "C" void g64_forward(void* stream,uint8_t** p,G64::Shape c){
-#define ARGS p[0],p[1],p[2],p[3],p[4],p[5],p[6],p[7],p[8],p[9],p[10],p[11],p[12],p[13],c
     if(c.world==64){
-        if(c.bs<=10)G64::mega_moe_g64<1,true><<<c.cores,nullptr,stream>>>(ARGS);
-        else G64::mega_moe_g64<32,true><<<c.cores,nullptr,stream>>>(ARGS);
-    }else if(c.bs<=10)G64::mega_moe_g64<1,false><<<c.cores,nullptr,stream>>>(ARGS);
-    else G64::mega_moe_g64<32,false><<<c.cores,nullptr,stream>>>(ARGS);
-#undef ARGS
+        if(c.bs<=10)G64::mega_moe_g64<1,true><<<c.cores,nullptr,stream>>>(G64_ARGS,nullptr);
+        else G64::mega_moe_g64<32,true><<<c.cores,nullptr,stream>>>(G64_ARGS,nullptr);
+    }else if(c.bs<=10)G64::mega_moe_g64<1,false><<<c.cores,nullptr,stream>>>(G64_ARGS,nullptr);
+    else G64::mega_moe_g64<32,false><<<c.cores,nullptr,stream>>>(G64_ARGS,nullptr);
 }
+extern "C" void g64_trace_forward(void* stream,uint8_t** p,G64::Shape c,uint8_t* stamps){
+    if(c.bs<=10)G64::mega_moe_g64<1,true,true><<<c.cores,nullptr,stream>>>(G64_ARGS,stamps);
+    else G64::mega_moe_g64<32,true,true><<<c.cores,nullptr,stream>>>(G64_ARGS,stamps);
+}
+#undef G64_ARGS
+#define G64_STAGE_NAME(s) #s " "
+extern "C" const char* g64_trace_stages(){return G64_STAGE_LIST(G64_STAGE_NAME);}
+#undef G64_STAGE_NAME

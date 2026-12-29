@@ -1,0 +1,59 @@
+#pragma once
+#include <kernel_operator.h>
+
+namespace G64 {
+// One invocation per slot and hardware lane. The host obtains the ABI names
+// from the same list; no tile-sized buffer and no timestamps in the normal kernel.
+#define G64_STAGE_LIST(X) X(SharedFC1) \
+    X(Publish) \
+    X(DispatchRoCE) \
+    X(DispatchUDMA) \
+    X(ReturnUDMA) \
+    X(ReturnRoCE) \
+    X(WaitDispatchRoCE) \
+    X(WaitDispatchUDMA) \
+    X(WaitReturnUDMA) \
+    X(WaitReturnRoCE) \
+    X(ReadMetadata) \
+    X(BuildRoutes) \
+    X(GatherRows) \
+    X(WaitDispatch) \
+    X(RoutedFC1) \
+    X(WaitFC1) \
+    X(SwiGLUQuant) \
+    X(WaitActivation) \
+    X(FC2) \
+    X(WaitFC2) \
+    X(CombineQuant) \
+    X(ReturnDirectory) \
+    X(PackReturn) \
+    X(FoldBF16)
+#define G64_STAGE_ENUM(s) s,
+enum class Stage : unsigned { G64_STAGE_LIST(G64_STAGE_ENUM) Count };
+#undef G64_STAGE_ENUM
+
+template<bool Enabled>
+struct StageTrace {
+    __gm__ int64_t* row;
+    __aicore__ explicit StageTrace(GM_ADDR base) {
+        if constexpr(Enabled){
+            const unsigned block=AscendC::GetBlockIdx();
+#ifdef __DAV_C310_VEC__
+            const unsigned lane=3*(block/AscendC::GetTaskRation())+1+AscendC::GetSubBlockIdx();
+#else
+            const unsigned lane=3*block;
+#endif
+            row=(__gm__ int64_t*)base+2*unsigned(Stage::Count)*lane;
+        }
+    }
+    __aicore__ inline void begin(Stage s) const {
+        if constexpr(Enabled)AscendC::WriteGmBypassDCache(row+2*unsigned(s),AscendC::GetSystemCycle());
+    }
+    __aicore__ inline void end(Stage s) const {
+        if constexpr(Enabled){
+            AscendC::PipeBarrier<PIPE_ALL>();
+            AscendC::WriteGmBypassDCache(row+2*unsigned(s)+1,AscendC::GetSystemCycle());
+        }
+    }
+};
+}
