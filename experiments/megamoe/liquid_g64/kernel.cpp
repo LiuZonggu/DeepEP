@@ -31,41 +31,100 @@ __aicore__ inline void rankBarrier(__gm__ uint64_t* peers, Shape c, unsigned v) 
 
 template<unsigned Chunks,bool Map>
 __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void route(__gm__ int32_t* ids,__gm__ uint32_t* bins,
-    __gm__ uint32_t* pairs,__gm__ uint32_t* inverse, Shape c,unsigned v) {
+    __gm__ uint32_t* pairs,__gm__ uint32_t* inverse,__gm__ uint32_t* staged,
+    __gm__ uint32_t* starts,Shape c,unsigned v) {
     auto t=Simt::GetThreadIdx<0>(),lane=t%32;
+    if constexpr(Chunks>1){
+        const unsigned tokens=c.world*c.bs, span=(tokens+Chunks-1)/Chunks;
+        if constexpr(!Map){
+            if(v>=Chunks)return;
+            __ubuf__ uint32_t cursor[E];
+            if(t<E)cursor[t]=0;
+            Simt::ThreadBarrier();
+            for(unsigned j=v*span*K+t;j<(v+1)*span*K && j<tokens*K;j+=T){
+                const unsigned e=unsigned(asc_ldcg(ids+j))-c.rank*E;
+                if(e<E){
+                    const unsigned i=Simt::AtomicAdd(cursor+e,1U);
+                    asc_stcg(staged+(v*E+e)*span+i,j);
+                }
+            }
+            Simt::ThreadBarrier();
+            if(t<E)asc_stcg(bins+v*E+t,cursor[t]);
+        }else{
+            // Consume the exact hits recorded by the count pass. Each bucket
+            // owns a disjoint row range; atomics are not replayed to build the inverse.
+            for(unsigned task=v*(T/32)+t/32;task<Chunks*E;task+=2*c.cores*(T/32)){
+                const unsigned e=task%E, first=asc_ldcg(bins+task);
+                const unsigned end=task+E<Chunks*E?asc_ldcg(bins+task+E):asc_ldcg(starts+e+1);
+                for(unsigned row=first+lane;row<end;row+=32){
+                    const unsigned j=asc_ldcg(staged+task*span+(row-first));
+                    asc_stcg(pairs+2*row,j);asc_stcg(pairs+2*row+1,e);asc_stcg(inverse+j,row);
+                }
+            }
+        }
+        Simt::ThreadFence();
+        return;
+    }
     unsigned hits=c.world*c.bs*K, span=((hits+31)/32+Chunks-1)/Chunks*32;
     for(unsigned task=v*(T/32)+t/32;task<E*Chunks;task+=2*c.cores*(T/32)){
         unsigned e=task/Chunks, first=task%Chunks*span, count=0;
         for(unsigned base=first;base<first+span && base<hits;base+=32){
-            unsigned j=base+lane; bool match=j<hits && ids[j]==int(c.rank*E+e);
+            unsigned j=base+lane; bool match=j<hits && asc_ldcg(ids+j)==int(c.rank*E+e);
             unsigned mask=Simt::WarpBallotSync(match);
             if constexpr(Map) if(match){
-                unsigned row=bins[task]+count+Simt::Popc(mask&((1U<<lane)-1));
-                pairs[2*row]=j; pairs[2*row+1]=e; inverse[j]=row;
+                unsigned row=asc_ldcg(bins+task)+count+Simt::Popc(mask&((1U<<lane)-1));
+                asc_stcg(pairs+2*row,j);asc_stcg(pairs+2*row+1,e);asc_stcg(inverse+j,row);
             }
             count+=Simt::Popc(mask);
         }
-        if constexpr(!Map) if(!lane) bins[task]=count;
+        if constexpr(!Map) if(!lane) asc_stcg(bins+task,count);
+    }
+    Simt::ThreadFence();
+}
+template<unsigned Chunks>
+__simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void prefix(__gm__ uint32_t* bins,
+    __gm__ uint32_t* starts,unsigned bs){
+    const unsigned e=Simt::GetThreadIdx<0>();
+    __ubuf__ uint32_t totals[E];
+    if(e<E){
+        unsigned n=0;for(unsigned s=0;s<Chunks;++s)n+=asc_ldcg(bins+s*E+e);
+        totals[e]=n;
+    }
+    Simt::ThreadBarrier();
+    if(e<E){
+        unsigned row=bs;for(unsigned i=0;i<e;++i)row+=totals[i];
+        asc_stcg(starts+e,row);
+        for(unsigned s=0;s<Chunks;++s){
+            const unsigned j=s*E+e,n=asc_ldcg(bins+j);asc_stcg(bins+j,row);row+=n;
+        }
+        if(e==E-1)asc_stcg(starts+E,row);
     }
     Simt::ThreadFence();
 }
 __simt_callee__ inline float bf(float x){return float(Simt::Cast<bfloat16_t,float,RoundMode::CAST_RINT>(x));}
+// Compensate the reciprocal multiply used for FP32 tensor division at half-INT8 ties.
+__simt_callee__ inline float quotient(float x,float d){
+    float inv=1.f/d, q=x*inv;
+    return Simt::Fma(Simt::Fma(-q,d,x),inv,q);
+}
+// The reference materializes the FP32 product before adding it to the ordered sum.
+__simt_callee__ inline float product(float a,float b){return Simt::Fma(a,b,0.f);}
 __simt_callee__ inline int8_t q8(float x){return int8_t(Simt::Rint(Simt::Max(-127.f,Simt::Min(127.f,x))));}
 __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void activation(__gm__ int32_t* dots,__gm__ uint32_t* pairs,
     __gm__ float* channel,__gm__ float* xs,__gm__ float* smooth,__gm__ int8_t* out,__gm__ float* ys,
     unsigned nr,unsigned v,unsigned workers){
     unsigned tid=Simt::GetThreadIdx<0>(),lane=tid%32;
     for(unsigned r=v*8+tid/32;r<nr;r+=workers*8){
-        unsigned e=pairs[2*r+1]; float vals[I/32],peak=0.f;
+        unsigned e=asc_ldcg(pairs+2*r+1); float vals[I/32],peak=0.f;
         for(unsigned j=0;j<I/32;++j){unsigned i=32*j+lane;
-            float gate=bf((float(dots[r*2*I+i])*channel[e*2*I+i])*xs[r]);
-            float up=bf((float(dots[r*2*I+I+i])*channel[e*2*I+I+i])*xs[r]);
+            float gate=bf((float(asc_ldcg(dots+r*2*I+i))*channel[e*2*I+i])*xs[r]);
+            float up=bf((float(asc_ldcg(dots+r*2*I+I+i))*channel[e*2*I+I+i])*xs[r]);
             vals[j]=bf((gate*(1.f/(1.f+Simt::Exp(-gate))))*up)*smooth[e*I+i];
             peak=Simt::Max(peak,Simt::Abs(vals[j]));
         }
-        peak=Simt::WarpReduceMaxSync(peak); float scale=peak/127.f;
+        peak=Simt::WarpReduceMaxSync(peak); float scale=quotient(peak,127.f);
         if(!lane) ys[r]=scale;
-        for(unsigned j=0;j<I/32;++j)out[r*I+32*j+lane]=q8(vals[j]*(scale>1.e-32f?127.f/peak:0.f));
+        for(unsigned j=0;j<I/32;++j)out[r*I+32*j+lane]=q8(vals[j]*(scale>1.e-32f?quotient(127.f,peak):0.f));
     }
     Simt::ThreadFence();
 }
@@ -84,14 +143,14 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void combine(__gm__ uint64_t* peer
         auto* dst=(__gm__ int8_t*)(peers[tok/c.bs]+returned+(uint64_t(c.rank)*c.capacity+tok%c.bs)*(H+64));
         float vals[H/32],peak=0.f;
         for(unsigned j=0;j<H/32;++j){unsigned col=j*32+lane;float sum=0.f;
-            for(unsigned z=0;z<n;++z){auto pos=tok*K+slots[z],r=inverse[pos],e=unsigned(ids[pos])%E;
-                sum+=bf((float(dots[r*H+col])*channel[e*H+col])*xs[r])*weights[pos];
+            for(unsigned z=0;z<n;++z){auto pos=tok*K+slots[z],r=asc_ldcg(inverse+pos),e=unsigned(ids[pos])%E;
+                sum+=product(bf((float(asc_ldcg(dots+uint64_t(r)*H+col))*channel[e*H+col])*xs[r]),weights[pos]);
             }
             vals[j]=sum;peak=Simt::Max(peak,Simt::Abs(sum));
         }
         float scale=Simt::WarpReduceMaxSync(peak)/127.f;
         if(!lane)*(__gm__ float*)(dst+H)=scale;
-        for(unsigned j=0;j<H/32;++j)dst[j*32+lane]=q8(vals[j]/Simt::Max(scale,1.e-30f));
+        for(unsigned j=0;j<H/32;++j)dst[j*32+lane]=q8(quotient(vals[j],Simt::Max(scale,1.e-30f)));
     }
     Simt::ThreadFence();
 }
@@ -102,11 +161,13 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void fold(GM_ADDR wire,__gm__ int3
         unsigned tok=i/H,col=i%H; uint64_t mask=0;
         for(unsigned j=0;j<K;++j){int e=ids[tok*K+j];if(e>=0 && e<int(c.world*E))mask|=1ULL<<(unsigned(e)/E);}
         float sum=0.f;
-        for(unsigned r=0;r<c.world;++r)if((mask>>r)&1){
+        while(mask){
+            const unsigned lo=uint32_t(mask),bits=lo?lo:uint32_t(mask>>32);
+            const unsigned r=(lo?0:32)+Simt::Popc((bits&-bits)-1U);mask&=mask-1;
             auto* p=wire+(uint64_t(r)*c.capacity+tok)*(H+64);
-            sum+=float(((__gm__ int8_t*)p)[col])*(*(__gm__ float*)(p+H));
+            sum+=product(float(asc_ldcg((__gm__ int8_t*)p+col)),asc_ldcg((__gm__ float*)(p+H)));
         }
-        sum+=bf((float(sharedDot[i])*channels[E*H+col])*sharedSF[tok]);
+        sum+=bf((float(asc_ldcg(sharedDot+i))*channels[E*H+col])*sharedSF[tok]);
         y[i]=Simt::Cast<bfloat16_t,float,RoundMode::CAST_RINT>(sum);
     }
     Simt::ThreadFence();
@@ -120,50 +181,64 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
     InitSocState(); Layout l(c);auto* peers=(__gm__ uint64_t*)peersAddr;
     auto* starts=(__gm__ uint32_t*)(tmp+l.starts);auto* pairs=(__gm__ uint32_t*)(tmp+l.rows);
     auto* dots=(__gm__ int32_t*)(tmp+l.dots);
+    // Local FC1 needs no peer data. Reserve paired Cube/AIV blocks for it
+    // while the other AIVs publish this rank's dispatch packets.
+    constexpr unsigned localCores=Chunks==1?6:8;
+    if(GetBlockIdx()/GetTaskRation()<localCores){
+        Project<H,2*I,Experts::Local>((__gm__ int8_t*)x,w1,m1,starts,dots,E,localCores,c.bs);
+    }
 #ifdef __DAV_C310_VEC__
     unsigned v=GetBlockIdx(),workers=2*c.cores;
     auto* wire=(GM_ADDR)peers[c.rank]; unsigned bytes=c.bs*K*4;
-    if(v==0)copyBytes(wire+l.ids,ids,bytes);
-    if(v==1)copyBytes(wire+l.probs,probs,bytes);
-    for(unsigned j=v;j<c.bs*K;j+=workers){
-        int id=ReadGmBypassDCache((__gm__ int32_t*)ids+j);if(id<0||id>=int(c.world*E))continue;
-        unsigned p=unsigned(id)/E,tok=j/K;bool first=true;
-        for(unsigned s=tok*K;s<j;++s){int prior=ReadGmBypassDCache((__gm__ int32_t*)ids+s);if(prior>=0&&unsigned(prior)/E==p)first=false;}
-        if(first){auto* dst=(GM_ADDR)peers[p]+l.inputs+(uint64_t(c.rank)*c.capacity+tok)*(H+64);
-            copyBytes(dst,x+uint64_t(tok)*H,H);copyBytes(dst+H,xs+tok*4,4);}
+    if(v>=2*localCores){
+        const unsigned worker=v-2*localCores, active=workers-2*localCores;
+        if(worker==0)copyBytes(wire+l.ids,ids,bytes);
+        if(worker==1)copyBytes(wire+l.probs,probs,bytes);
+        if(worker==2)copyBytes(tmp+l.s1,xs,c.bs*4);
+        for(unsigned tok=worker;tok<c.bs;tok+=active)WriteGmBypassDCache(pairs+2*tok+1,E);
+        if constexpr(Chunks==1){
+            // Publish once at the source. Small batches pull directly into GMM1 order.
+            for(unsigned tok=worker;tok<c.bs;tok+=active){
+                auto* dst=wire+l.inputs+uint64_t(tok)*(H+64);
+                copyBytes(dst,x+uint64_t(tok)*H,H);
+                WriteGmBypassDCache((__gm__ uint32_t*)(dst+H),ReadGmBypassDCache((__gm__ uint32_t*)xs+tok));
+            }
+        }else for(unsigned j=worker;j<c.bs*K;j+=active){
+            int id=ReadGmBypassDCache((__gm__ int32_t*)ids+j);if(id<0||id>=int(c.world*E))continue;
+            unsigned p=unsigned(id)/E,tok=j/K;bool first=true;
+            for(unsigned s=tok*K;s<j;++s){int prior=ReadGmBypassDCache((__gm__ int32_t*)ids+s);if(prior>=0&&unsigned(prior)/E==p)first=false;}
+            if(first){auto* dst=(GM_ADDR)peers[p]+l.inputs+(uint64_t(c.rank)*c.capacity+tok)*(H+64);
+                copyBytes(dst,x+uint64_t(tok)*H,H);
+                WriteGmBypassDCache((__gm__ uint32_t*)(dst+H),ReadGmBypassDCache((__gm__ uint32_t*)xs+tok));}
+        }
     }
     rankBarrier(peers,c,v);
     for(unsigned p=v;p<c.world;p+=workers){copyBytes(tmp+p*bytes,(GM_ADDR)peers[p]+l.ids,bytes);
         copyBytes(tmp+(c.world+p)*bytes,(GM_ADDR)peers[p]+l.probs,bytes);}
     SyncAll<true>(); auto* bins=(__gm__ uint32_t*)(tmp+l.bins);auto* inv=(__gm__ uint32_t*)(tmp+l.inverse);
-    Simt::VF_CALL<route<Chunks,false>>(Simt::Dim3{T},(__gm__ int32_t*)tmp,bins,pairs,inv,c,v);
+    Simt::VF_CALL<route<Chunks,false>>(Simt::Dim3{T},(__gm__ int32_t*)tmp,bins,pairs,inv,(__gm__ uint32_t*)(tmp+l.staged),starts,c,v);
     SyncAll<true>();
-    if(!v){unsigned total=0;for(unsigned e=0;e<E;++e){WriteGmBypassDCache(starts+e,total);
-        for(unsigned s=0;s<Chunks;++s){unsigned j=e*Chunks+s,n=ReadGmBypassDCache(bins+j);
-            WriteGmBypassDCache(bins+j,total);total+=n;}} WriteGmBypassDCache(starts+E,total); WriteGmBypassDCache(starts+E+1,total+c.bs);}
-    SyncAll<true>(); Simt::VF_CALL<route<Chunks,true>>(Simt::Dim3{T},(__gm__ int32_t*)tmp,bins,pairs,inv,c,v);
+    if(!v)Simt::VF_CALL<prefix<Chunks>>(Simt::Dim3{T},bins,starts,c.bs);
+    SyncAll<true>(); Simt::VF_CALL<route<Chunks,true>>(Simt::Dim3{T},(__gm__ int32_t*)tmp,bins,pairs,inv,(__gm__ uint32_t*)(tmp+l.staged),starts,c,v);
     SyncAll<true>();unsigned nr=ReadGmBypassDCache(starts+E);
-    for(unsigned t=v;t<c.bs;t+=workers){
-        unsigned r=nr+t; WriteGmBypassDCache(pairs+2*r+1,E);
-        copyBytes(tmp+l.a1+uint64_t(r)*H,x+uint64_t(t)*H,H);
-        copyBytes(tmp+l.s1+4*r,xs+4*t,4);
-    }
-    for(unsigned r=v;r<nr;r+=workers){unsigned tok=ReadGmBypassDCache(pairs+2*r)/K;
-        auto* src=wire+l.inputs+(uint64_t(tok/c.bs)*c.capacity+tok%c.bs)*(H+64);
-        copyBytes(tmp+l.a1+uint64_t(r)*H,src,H);copyBytes(tmp+l.s1+4*r,src+H,4);}
+    for(unsigned r=c.bs+v;r<nr;r+=workers){unsigned tok=ReadGmBypassDCache(pairs+2*r)/K;
+        auto* src=Chunks==1?(GM_ADDR)peers[tok/c.bs]+l.inputs+uint64_t(tok%c.bs)*(H+64)
+                            :wire+l.inputs+(uint64_t(tok/c.bs)*c.capacity+tok%c.bs)*(H+64);
+        copyBytes(tmp+l.a1+uint64_t(r)*H,src,H);
+        WriteGmBypassDCache((__gm__ uint32_t*)(tmp+l.s1)+r,ReadGmBypassDCache((__gm__ uint32_t*)(src+H)));}
 #endif
-    SyncAll<false>(); Project<H,2*I>((__gm__ int8_t*)(tmp+l.a1),w1,m1,starts,dots,E+1,c.cores);
+    SyncAll<false>(); Project<H,2*I,Experts::Routed>((__gm__ int8_t*)(tmp+l.a1),w1,m1,starts,dots,E,c.cores,c.bs);
     SyncAll<false>();
 #ifdef __DAV_C310_VEC__
     Simt::VF_CALL<activation>(Simt::Dim3{T},dots,pairs,(__gm__ float*)ch1,(__gm__ float*)(tmp+l.s1),
-        (__gm__ float*)smooth,(__gm__ int8_t*)(tmp+l.a2),(__gm__ float*)(tmp+l.s2),nr+c.bs,v,workers);
+        (__gm__ float*)smooth,(__gm__ int8_t*)(tmp+l.a2),(__gm__ float*)(tmp+l.s2),nr,v,workers);
 #endif
-    SyncAll<false>(); Project<I,H>((__gm__ int8_t*)(tmp+l.a2),w2,m2,starts,dots,E+1,c.cores);
+    SyncAll<false>(); Project<I,H,Experts::All>((__gm__ int8_t*)(tmp+l.a2),w2,m2,starts,dots,E,c.cores,c.bs);
     SyncAll<false>();
 #ifdef __DAV_C310_VEC__
     Simt::VF_CALL<combine>(Simt::Dim3{T},peers,(__gm__ int32_t*)tmp,(__gm__ float*)(tmp+c.world*bytes),
         inv,dots,(__gm__ float*)(tmp+l.s2),(__gm__ float*)ch2,l.returns,c,v);
-    rankBarrier(peers,c,v);Simt::VF_CALL<fold>(Simt::Dim3{T},wire+l.returns,(__gm__ int32_t*)ids,(__gm__ bfloat16_t*)y,dots+uint64_t(nr)*H,(__gm__ float*)(tmp+l.s2)+nr,(__gm__ float*)ch2,c,v);
+    rankBarrier(peers,c,v);Simt::VF_CALL<fold>(Simt::Dim3{T},wire+l.returns,(__gm__ int32_t*)ids,(__gm__ bfloat16_t*)y,dots,(__gm__ float*)(tmp+l.s2),(__gm__ float*)ch2,c,v);
 #endif
 #endif
 }

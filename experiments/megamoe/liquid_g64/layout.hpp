@@ -10,7 +10,7 @@ struct Shape { uint32_t world, rank, bs, capacity, cores; };
 #endif
 G64_HD uint64_t align(uint64_t v) { return (v+511)/512*512; }
 struct Layout {
-    uint64_t ids, probs, inputs, returns, wire, bins, starts, rows, inverse, a1, s1, a2, s2, dots, scratch;
+    uint64_t ids, probs, inputs, returns, wire, bins, starts, rows, inverse, a1, s1, a2, s2, dots, staged, scratch;
     G64_HD explicit Layout(Shape c) {
         uint64_t tokens=uint64_t(c.world)*c.capacity, hits=tokens*K+c.capacity;
         ids=align((c.world+2*c.cores)*64); probs=ids+align(c.capacity*K*4);
@@ -19,7 +19,9 @@ struct Layout {
         bins=align(tokens*K*8); starts=bins+align(E*32*4); rows=starts+512;
         inverse=rows+align(hits*8); a1=inverse+align(hits*4); s1=a1+hits*H;
         a2=s1+align(hits*4); s2=a2+hits*I; dots=s2+align(hits*4);
-        scratch=dots+hits*H*4;
+        staged=dots+hits*H*4;
+        // A token can hit a given expert only once in its distinct TopK.
+        scratch=staged+E*((tokens+31)/32)*32*sizeof(uint32_t);
     }
 };
 #undef G64_HD
