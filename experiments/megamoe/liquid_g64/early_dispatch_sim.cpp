@@ -10,19 +10,32 @@
 #endif
 
 namespace G64 {
+template<bool FromInputs>
 __mix__(1,2) __global__ __aicore__ void earlyDispatchModel(GM_ADDR wire,GM_ADDR scratch,GM_ADDR logical,Shape c,
-                                                         unsigned groups){
+    unsigned groups,GM_ADDR x,GM_ADDR scales,GM_ADDR probs){
 #ifdef __DAV_C310_VEC__
     InitSocState();
     const unsigned modelLane=GetBlockIdx(),modelLanes=2*groups;
-    // Only publish, tx, inputMap and inputCount are accessed in these two stages.
-    // Rebase the regions into the fixture buffers. Only the locally published
-    // physical TopK is available when the outgoing order is built.
-    GatewayLayout gw(c);gw.publish=0;gw.tx=align(gw.packet(c.capacity));
-    Layout work(c);work.inputMap=0;work.inputCount=align(68*c.capacity*4);
-    auto* ids=(__gm__ int32_t*)(wire+c.bs*(H+4));
+    GatewayLayout gw(c);Layout work(c);
+    if constexpr(!FromInputs){
+        // The compact fixture also runs with two groups on the instruction model.
+        gw.publish=0;gw.tx=align(gw.packet(c.capacity));
+        work.inputMap=0;work.inputCount=align(68*c.capacity*4);
+    }
+    GM_ADDR pkt=wire+gw.publish;
+    auto* ids=(__gm__ int32_t*)(pkt+c.bs*(H+4));
     if(modelLane==0)Simt::VF_CALL<publishRoutes>(Simt::Dim3{T},(__gm__ int32_t*)logical,ids,c);
+    if constexpr(FromInputs){
+        const unsigned bytes=c.bs*K*4;
+        if(modelLane==1)copyBytes(pkt+c.bs*(H+4)+bytes,probs,bytes);
+        if(modelLane==2)copyBytes(pkt+c.bs*H,scales,c.bs*4);
+    }
     PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();SyncAll<true>();
+    if constexpr(FromInputs){
+        // The four planner AIVs perform no QP work. Their last publish copy
+        // goes directly into prepareOutgoing(false), as in the fused kernel.
+        for(unsigned t=modelLane;t<c.bs;t+=modelLanes)copyBytes(pkt+t*H,x+t*H,H);
+    }
     for(unsigned step=0;step<2;++step){
         for(unsigned lane=modelLane;lane<2*c.cores;lane+=modelLanes){
             InputGateway input{{wire,gw,c,lane},scratch,work};
@@ -36,8 +49,21 @@ __mix__(1,2) __global__ __aicore__ void earlyDispatchModel(GM_ADDR wire,GM_ADDR 
 }
 // Same vector path at full production width for the one-NPU regression.
 extern "C" void g64_replay_early_dispatch(void* stream,uint8_t* wire,uint8_t* scratch,uint8_t* ids,G64::Shape c){
-    G64::earlyDispatchModel<<<c.cores,nullptr,stream>>>(wire,scratch,ids,c,c.cores);
+    G64::earlyDispatchModel<false><<<c.cores,nullptr,stream>>>(wire,scratch,ids,c,c.cores,nullptr,nullptr,nullptr);
 }
+#ifdef G64_HARDWARE_REPLAY
+extern "C" void g64_replay_published_dispatch(void* stream,uint8_t* wire,uint8_t* scratch,uint8_t* ids,
+    uint8_t* x,uint8_t* scales,uint8_t* probs,G64::Shape c){
+    G64::earlyDispatchModel<true><<<c.cores,nullptr,stream>>>(wire,scratch,ids,c,c.cores,x,scales,probs);
+}
+#ifndef __NPU_DEVICE__
+extern "C" void g64_dispatch_views(G64::Shape c,uint64_t* fields){
+    G64::GatewayLayout gw(c);G64::Layout work(c);
+    fields[0]=gw.bytes;fields[1]=gw.publish;fields[2]=gw.tx;
+    fields[3]=work.scratch;fields[4]=work.inputMap;fields[5]=work.inputCount;
+}
+#endif
+#endif
 #if !defined(__NPU_DEVICE__) && !defined(G64_HARDWARE_REPLAY)
 #define CHECK(x) do{int rc=(x);if(rc){std::fprintf(stderr,"%s: %d\n",#x,rc);return false;}}while(0)
 static bool checkBatch(aclrtStream stream,unsigned bs,unsigned rank){
@@ -81,7 +107,7 @@ static bool checkBatch(aclrtStream stream,unsigned bs,unsigned rank){
     CHECK(aclrtMemcpy(w,wire.size(),wire.data(),wire.size(),ACL_MEMCPY_HOST_TO_DEVICE));
     CHECK(aclrtMemset(s,scratch,poison,scratch));
     CHECK(aclrtMemcpy(r,ids.size()*4,ids.data(),ids.size()*4,ACL_MEMCPY_HOST_TO_DEVICE));
-    earlyDispatchModel<<<2,nullptr,stream>>>((uint8_t*)w,(uint8_t*)s,(uint8_t*)r,c,2);
+    earlyDispatchModel<false><<<2,nullptr,stream>>>((uint8_t*)w,(uint8_t*)s,(uint8_t*)r,c,2,nullptr,nullptr,nullptr);
     CHECK(aclrtSynchronizeStream(stream));
     CHECK(aclrtMemcpy(wire.data(),wire.size(),w,wire.size(),ACL_MEMCPY_DEVICE_TO_HOST));
     std::array<uint32_t,4> actual{};

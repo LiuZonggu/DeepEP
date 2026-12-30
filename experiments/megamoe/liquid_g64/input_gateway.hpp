@@ -192,21 +192,23 @@ struct InputGateway : Gateway {
     __aicore__ void prepareOutgoing(bool local) const {
         if(v<16)return;
         const unsigned lane=v-16;
-        if(c.bs>=448){
-            if(local){
-                packOutputRows(lane,2*c.cores-16);
-                SetFlag<HardEvent::MTE3_S>(EVENT_ID0);WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
-            }else if(lane<4){
-                auto* ids=(__gm__ int32_t*)(base+l.publish+c.bs*(H+4));
+        if(!local){
+            if(lane>=4)return;
+            // copyBytes ends with an MTE3 -> MTE2 wait. Hand the low UB used by
+            // the deferred activation copies to the VF before it sets warp totals.
+            if((c.schedule&DeferredPut) && v<c.bs){
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            }
+            auto* ids=(__gm__ int32_t*)(base+l.publish+c.bs*(H+4));
+            if(c.bs>=448){
                 planOrder<true>(64+lane,lane,ids);
                 SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
-            }
-        }else if(local){
-            packOutgoing(lane,2*c.cores-16);
-        }else if(lane<4){
-            auto* ids=(__gm__ int32_t*)(base+l.publish+c.bs*(H+4));
-            planOrder(64+lane,lane,ids);
-        }
+            }else planOrder(64+lane,lane,ids);
+        }else if(c.bs>=448){
+            packOutputRows(lane,2*c.cores-16);
+            SetFlag<HardEvent::MTE3_S>(EVENT_ID0);WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+        }else packOutgoing(lane,2*c.cores-16);
     }
     __aicore__ void plan() const {
         const bool early=c.schedule&EarlyDispatch;
