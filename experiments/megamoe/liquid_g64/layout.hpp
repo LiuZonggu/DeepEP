@@ -25,7 +25,7 @@ G64_HD unsigned activationShards(unsigned rows,unsigned pairs){
 }
 G64_HD uint64_t align(uint64_t v) { return (v+511)/512*512; }
 struct Layout {
-    uint64_t ids, probs, inputs, returns, wire, bins, starts, rows, inverse, a1, s1, a2, s2, dots, staged, returnMap, inputMap, inputCount, needs, ready, projected, activated, scratch;
+    uint64_t ids, probs, inputs, returns, wire, bins, starts, rows, inverse, a1, s1, a2, s2, dots, staged, returnMap, inputMap, inputCount, needs, ready, projected, activated, getMasks, scratch;
     unsigned tileStride;
     G64_HD explicit Layout(Shape c) {
         uint64_t tokens=uint64_t(c.world)*c.capacity, hits=tokens*K;
@@ -43,7 +43,8 @@ struct Layout {
         tileStride=(tokens+255)/256; // worst case: every source token chooses this expert once
         needs=inputCount+512;ready=needs+align(P*tileStride*4);
         projected=ready+align(P*tileStride*4);activated=projected+align(P*tileStride*(2*I/256)*4);
-        scratch=activated+align(2*P*tileStride*(2*H/256)*4);
+        getMasks=activated+align(2*P*tileStride*(2*H/256)*4);
+        scratch=getMasks+(c.world==64 && c.capacity>=448?align(c.world*2*((c.capacity+31)/32)*4):0);
     }
 };
 struct GatewayLayout {

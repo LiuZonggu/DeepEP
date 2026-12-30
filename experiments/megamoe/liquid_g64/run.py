@@ -177,6 +177,15 @@ def run(args):
                      different=int((y!=ref).sum()),max_abs=float(delta.abs().max()),
                      rel_rmse=float(delta.norm()/ref.float().norm().clamp_min(1e-30)),
                      finite=bool(y.isfinite().all() and ref.isfinite().all()))
+            if per["different"]:
+                # Preserve one value from this accuracy replay before timing overwrites y.
+                index = int(torch.nonzero((y != ref).reshape(-1), as_tuple=False)[0, 0])
+                token, channel = divmod(index, H)
+                per["first_output_difference"] = {
+                    "token": token, "channel": channel,
+                    "actual_bf16_bits": int(y[token, channel].view(torch.int16)) & 65535,
+                    "golden_bf16_bits": int(ref[token, channel].view(torch.int16)) & 65535,
+                }
             if args.stage_check:
                 per["max_abs"] = per["max_abs"] if math.isfinite(per["max_abs"]) else None
                 per["rel_rmse"] = per["rel_rmse"] if math.isfinite(per["rel_rmse"]) else None

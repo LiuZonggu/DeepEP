@@ -10,8 +10,32 @@ import numpy as np
 import torch
 import torch_npu
 from torch_npu import profiler
+from check import g
 from routes import physical_ids,measure
 from runtime import Shape,H,K,E
+
+
+def check_half_code(lib):
+    # Rank 37, slot 2 of the BS512/P99 field case: peak=9/512 with a
+    # half-peak column. The NPU scalar-divisor golden rounds that column to 64.
+    dev=torch.device("npu",torch.npu.current_device())
+    shape=Shape(64,37,1,1,28)
+    ids=torch.full((64*K,),-1,dtype=torch.int32,device=dev);ids[0]=37*(E+1)+2
+    weights=torch.zeros(64*K,dtype=torch.float32,device=dev);weights[0]=1
+    dots=torch.zeros((1,H),dtype=torch.int32,device=dev);dots[0,0]=-18;dots[0,1]=9
+    sf=torch.ones(1,device=dev);channel=torch.full((E+1,H),1/1024,device=dev)
+    inv=torch.zeros_like(ids);pair=torch.tensor([0,2],dtype=torch.int32,device=dev)
+    dest=torch.empty(64*4608,dtype=torch.uint8,device=dev)
+    buffers=[dest,ids,weights,inv,pair,dots,sf,channel]
+    ptrs=(C.c_void_p*len(buffers))(*(t.data_ptr() for t in buffers))
+    codes,scale=g.quantize_per_token_int8(dots[0].float()/1024,mode="combine")
+    assert int(codes[1])==64
+    for live in (False,True):
+        dest.fill_(165);torch.npu.synchronize()
+        lib.g64_combine_replay(torch.npu.current_stream().npu_stream,ptrs,shape,1,live)
+        torch.npu.synchronize()
+        assert torch.equal(dest[:H].view(torch.int8),codes)
+        assert torch.equal(dest[H:H+4].view(torch.int32),scale.view(torch.int32))
 
 
 def replay(lib,ids,rank,out,profile):
@@ -39,8 +63,9 @@ def replay(lib,ids,rank,out,profile):
     ptrs=(C.c_void_p*8)(*(v.data_ptr() for v in buffers))
     def launch(live):
         lib.g64_combine_replay(torch.npu.current_stream().npu_stream,ptrs,shape,len(hits),live)
-    launch(False);ref=dest.clone()
-    dest.fill_(165);launch(True);torch.npu.synchronize()
+    torch.npu.synchronize()
+    launch(False);torch.npu.synchronize();ref=dest.clone()
+    dest.fill_(165);torch.npu.synchronize();launch(True);torch.npu.synchronize()
     if not torch.equal(dest,ref):
         raise AssertionError(f"{int((dest!=ref).sum())} bytes differ (including FP32 scales / empty packets)")
     # Independently check a row from each observed multiplicity, including its raw token-scale bits.
@@ -57,13 +82,10 @@ def replay(lib,ids,rank,out,profile):
             row=inverse[j];e=flat[j]%(E+1)
             fc2=((dots[row].float()*channels[e])*xs[row]).bfloat16()
             summed+=fc2.float()*weights.reshape(-1)[j]
-        scale=summed.abs().max()/127.
-        # Device scalar division for scale may differ by one FP32 ulp from host tensor division;
-        # old/new raw scales are already checked bitwise above.
-        actual_scale=packet[off+H:off+H+4].view(np.float32)[0]
-        np.testing.assert_allclose(actual_scale,scale.item(),rtol=2e-7,atol=0)
-        code=(summed/max(actual_scale,1.e-30)).round().clamp(-127,127).to(torch.int8)
-        np.testing.assert_array_equal(packet[off:off+H].view(np.int8),code.numpy())
+        code,scale=g.quantize_per_token_int8(summed.to(dev),mode="combine")
+        expected_scale=scale.cpu().numpy().reshape(-1).view(np.uint32)[0]
+        assert packet[off+H:off+H+4].view(np.uint32)[0]==expected_scale
+        np.testing.assert_array_equal(packet[off:off+H].view(np.int8),code.cpu().numpy())
     result=dict(rank=rank,bs=shape.bs,hits=len(hits),packets=int((counts>0).sum()),max_hits=int(counts.max()),
                 different_bytes=0,route_sha256=hashlib.sha256(ids.astype("<i4").tobytes()).hexdigest())
     if profile:
@@ -74,7 +96,7 @@ def replay(lib,ids,rank,out,profile):
             experimental_config=profiler._ExperimentalConfig(profiler_level=profiler.ProfilerLevel.Level0,data_simplification=False),
             on_trace_ready=profiler.tensorboard_trace_handler(str(out/"profile"))) as prof:
             for live in (False,True):
-                torch.amax(flush,dim=0,out=sink);launch(live)
+                torch.amax(flush,dim=0,out=sink);torch.npu.synchronize();launch(live)
             torch.npu.synchronize();prof.step()
         table,=(out/"profile").rglob("kernel_details.csv")
         with table.open() as f:
@@ -97,6 +119,7 @@ if __name__=="__main__":
     torch.npu.set_device(a.device);lib=C.CDLL(str(a.library.resolve(strict=True)))
     lib.g64_combine_replay.argtypes=[C.c_void_p,C.POINTER(C.c_void_p),Shape,C.c_uint32,C.c_bool]
     lib.g64_combine_replay.restype=None
+    check_half_code(lib)
     measured=replay(lib,ids,a.rank,a.out,True)
     # All eight hits in reverse physical expert order, plus a completely empty rank.
     stress=np.tile((a.rank*E+np.arange(8,0,-1,dtype=np.int32)),(64,1,1))

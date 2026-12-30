@@ -20,12 +20,14 @@ fi
 if [[ ${G64_RETURN_OVERLAP:-0} == 1 ]]; then flags+=(-DG64_RETURN_OVERLAP=1); fi
 src="$d/kernel.cpp"
 if [[ ${2:-} == --early-dispatch-replay ]]; then src="$d/early_dispatch_sim.cpp"; flags+=(-DG64_HARDWARE_REPLAY); fi
+if [[ ${2:-} == --get-plan-replay ]]; then src="$d/get_plan_replay.cpp"; fi
 if [[ ${2:-} == --activation-replay ]]; then src="$d/activation_replay.cpp"; fi
 if [[ ${2:-} == --combine-replay ]]; then src="$d/combine_replay.cpp"; fi
 if [[ ${2:-} == --fold-replay ]]; then src="$d/fold_replay.cpp"; fi
 extra=()
-if [[ ${2:-} == --intra-replay || ${2:-} == --tail-replay || ${2:-} == --send-replay ]]; then
+if [[ ${2:-} == --get-udma-replay || ${2:-} == --intra-replay || ${2:-} == --tail-replay || ${2:-} == --send-replay ]]; then
     src="$d/intra_replay.cpp"
+    if [[ ${2:-} == --get-udma-replay ]]; then src="$d/get_udma_replay.cpp"; fi
     if [[ ${2:-} == --send-replay ]]; then src="$d/send_replay.cpp"; fi
     if [[ ${2:-} == --tail-replay ]]; then src="$d/tail_replay.cpp"; fi
     g++ -std=c++17 -O2 -fPIC -I"$a/include" -I"$sdk/include" -I"$sdk/src" -c "$d/intra_replay_host.cpp" -o "$o/intra_host.o"

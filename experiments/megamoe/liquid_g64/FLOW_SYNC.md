@@ -169,3 +169,39 @@ OMP_NUM_THREADS=1 python3.11 "$D/replay_early_dispatch.py" --library "$OUT/build
 ```bash
 bash experiments/megamoe/liquid_g64/verify_pack42_sim.sh "$OUT" --metadata-wqe
 ```
+
+### 20:09 四机验收与机内 GET 优化
+
+四节点均为 `3714e2ef76590f73e971096e3e696e1bfec59a39`，CANN 9.2.T103，schedule=27，capacity=512；四份融合库 SHA-256 均为 `c46f09a314d6b708a53abde2c7de32276d947d4f9d44bdfd6014df259fdd3d8c`。四组均完成。以下结果按 256 张原生表的 1,536 个融合核样本复算，保留第 4～6 次，每次先取 64 卡最大值。
+
+| BS / 路由 | 第4次 µs | 第5次 µs | 第6次 µs | 均值 µs | 目标 µs | 专家行 / 副本行 | BF16 差异 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 448 / balanced | 3529.902 | 3705.079 | 4758.318 | 3997.766 | 338 | 229376 / 380 | 0 |
+| 448 / p99 | 4930.093 | 4423.154 | 4560.560 | 4637.936 | 338 | 229376 / 204 | 0 |
+| 512 / balanced | 4685.633 | 3837.352 | 3840.006 | 4120.997 | 348 | 262144 / 444 | 0 |
+| 512 / p99 | 5194.977 | 5040.426 | 5021.975 | 5085.793 | 348 | 262144 / 211 | 1 |
+
+逐源重算四份 routes.npy，所有卡的 11 槽计数、18,432 条链路阶段记录中的设备/推导字节都一致，四组打点输出均与普通核一致。四组首个可执行 FC1 块的跨卡中位时刻依次为 586.299、380.925、645.469、444.158 µs。BS512 均衡时，每卡对非本卡 peer 的首、尾两波 DispatchUDMA 单 owner 时间先在卡内取中位数、再跨卡取中位数，分别为 271.331、222.456 µs，包含提交及 quiet。
+
+**大 BS 接收端。** 每个目的 rank 在已有的接收目录 VF 内用 warp ballot 写两组位图，每位对应一个源 token，分别记录首波与尾波。QP owner 只枚举置位的连续段，跨 32 token 边界继续合并。稀疏来源的压紧起点仅在开启新请求时读取；同机来源直接使用 token 行。capacity=512 时每卡增加 8 KiB scratch。四组现场路由的标量目录读取（逐 token 目录、位图及压紧起点）推导分别少 92.49%、93.42%、92.49%、93.43%。在单卡回放中，每一条 GET 的源行、目的行和长度均与逐 token 参考一致，共 768,320 条。
+
+**16 张 Ascend950PR，CANN 9.2.T101。** 逐一重放原 EP64 的四个主机切片。每个模式逐字校验接收行和未命中位置；每个切片做六对交替顺序的调用。计时包含目录构建、两波真实 UDMA GET 和两次 quiet。每次先取 16 卡最大耗时，每个切片取六次中位数，表中列出四个切片的最大中位数。跨机 RoCE、FC1/FC2 和回传不在这个计时窗口内。
+
+| BS / 路由 | 原扫描 µs | 位图 µs | 降幅 |
+|---|---:|---:|---:|
+| 448 / balanced | 565.598 | 301.355 | 46.7% |
+| 448 / p99 | 640.625 | 389.855 | 39.1% |
+| 512 / balanced | 671.693 | 362.227 | 46.1% |
+| 512 / p99 | 747.865 | 440.990 | 41.0% |
+
+**唯一精度差异。** 现场报告为源 rank 7，1 个 BF16，最大绝对差 0.000244140625，未保存坐标。用现场路由、同一输入及权重种子恢复该源的 4,096 条命中，在一张 NPU 上按原物理槽顺序回放激活、Combine 和 Fold，与 NPU golden 比较，复现出同一误差数、幅度和输出范数。回放坐标为 token 94、通道 2441，执行 rank 37 的物理槽 2。峰值 9/512；生产 Combine 的 scale 位型为 0x39112245，golden 的标量除法得到 0x39112244，半峰值列分别量化为 63 和 64。Combine 改为乘以与 NPU 标量除法一致的 FP32 倒数。修复后同一源 rank 的 2,097,152 个 BF16 与 NPU golden 逐元素一致，64 个执行 rank 的回包 INT8 与 FP32 scale 位型也全部一致。空专家、同一 token 命中八个逆序物理槽及半峰值用例通过。今后正式精度回放遇到差异会记录首个坐标及 BF16 原始位。
+
+复现命令（ROUTES 指向含四个 bs*/routes.npy 的现场节点 0 结果目录）：
+
+```bash
+D=experiments/megamoe/liquid_g64
+bash "$D/build.sh" "$OUT/planner" --get-plan-replay
+python3.11 "$D/replay_get_plan.py" --library "$OUT/planner/libliquid_g64.so" --routes "$ROUTES" --device "$DEVICE" --out "$OUT/plan-check"
+bash "$D/build.sh" "$OUT/udma" --get-udma-replay
+torchrun --standalone --nproc-per-node=16 "$D/replay_get_udma.py" --library "$OUT/udma/libliquid_g64.so" --routes "$ROUTES" --out "$OUT/transfer-check"
+```

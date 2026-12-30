@@ -115,6 +115,11 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void prefix(__gm__ uint32_t* bins,
 }
 // The reference materializes the FP32 product before adding it to the ordered sum.
 __simt_callee__ inline float product(float a,float b){return Simt::Fma(a,b,0.f);}
+// The NPU golden's scalar divisor in Combine uses a rounded FP32 reciprocal.
+// Dispatch uses tensor division and has a different scale contract.
+__simt_callee__ inline float combineScale(float peak){
+    return product(peak,1.f/127.f);
+}
 template<bool Network>
 __simt_callee__ inline __gm__ int8_t* returnPacket(__gm__ uint64_t* peers,uint64_t returned,unsigned stride,Shape c,unsigned tok,__gm__ uint32_t* map){
     if constexpr(Network)if(map)return (__gm__ int8_t*)peers+asc_ldcg(map+2*tok);
@@ -143,7 +148,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void combine(__gm__ uint64_t* peer
             }
             vals[j]=sum;peak=Simt::Max(peak,Simt::Abs(sum));
         }
-        float scale=Simt::WarpReduceMaxSync(peak)/127.f;
+        float scale=combineScale(Simt::WarpReduceMaxSync(peak));
         if(!lane)*(__gm__ float*)(dst+H)=scale;
         for(unsigned j=0;j<H/32;++j)dst[j*32+lane]=q8(quotient(vals[j],Simt::Max(scale,1.e-30f)));
     }
@@ -190,7 +195,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void combineHits(__gm__ uint64_t* 
         Simt::ThreadBarrier(); // previous packet's readers are done with warpPeak
         if(lane==0)warpPeak[t/W]=peak;
         Simt::ThreadBarrier();
-        const float scale=Simt::WarpReduceMaxSync(lane<T/W?warpPeak[lane]:0.f)/127.f;
+        const float scale=combineScale(Simt::WarpReduceMaxSync(lane<T/W?warpPeak[lane]:0.f));
         auto* dst=returnPacket<Network>(peers,returned,stride,c,tok,map);
         if(t==0)*(__gm__ float*)(dst+H)=scale;
         const float d=Simt::Max(scale,1.e-30f);

@@ -23,7 +23,7 @@ __mix__(0,1) __global__ __aicore__ void verifyPack42(GM_ADDR x,GM_ADDR out,GM_AD
         SetFlag<HardEvent::V_MTE3>(0);WaitFlag<HardEvent::V_MTE3>(0);DataCopy(res,dst,32768);
     }else{
         auto* ids=(__gm__ int32_t*)gmIds;auto* order=(__gm__ uint32_t*)gmOrder;
-        Simt::VF_CALL<inputOrder<false>>(Simt::Dim3{T},ids,order,(__gm__ uint32_t*)gmCount,bs,1U,17U,true);
+        Simt::VF_CALL<inputOrder<false,false>>(Simt::Dim3{T},ids,order,(__gm__ uint32_t*)gmCount,bs,1U,17U,true,(__gm__ uint32_t*)nullptr);
         Simt::VF_CALL<returnDirectory>(Simt::Dim3{T},ids,(__gm__ uint32_t*)gmDir,bs,1U,
             (__gm__ uint32_t*)gmMap,1U,4096U,8192U,false);
         Simt::VF_CALL<tileNeeds>(Simt::Dim3{T},(__gm__ uint32_t*)gmRows,order,

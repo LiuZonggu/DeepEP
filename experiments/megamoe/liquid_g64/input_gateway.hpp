@@ -4,9 +4,9 @@
 #ifdef __DAV_C310_VEC__
 namespace G64 {
 constexpr unsigned InputEarly=1U<<16,InputMine=1U<<17,InputLive=1U<<18;
-template<bool Inverse>
+template<bool Inverse, bool Masks=false>
 __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void inputOrder(__gm__ int32_t* ids,__gm__ uint32_t* map,
-    __gm__ uint32_t* count,unsigned bs,unsigned host,unsigned rank,bool split){
+    __gm__ uint32_t* count,unsigned bs,unsigned host,unsigned rank,bool split,__gm__ uint32_t* masks){
     unsigned t=Simt::GetThreadIdx<0>(),lane=t%32,warp=t/32,carry=0;
     __ubuf__ unsigned totals[T/32];
     for(unsigned base=0;base<bs;base+=T){
@@ -17,6 +17,16 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void inputOrder(__gm__ int32_t* id
             live=1U;
             head|=unsigned(!split || id==r*P);
             mine|=unsigned(r==rank);
+        }
+        if constexpr(Masks){
+            // Both waves use the same source order; each warp publishes the
+            // original token positions selected by this execution rank.
+            unsigned early=Simt::WarpBallotSync(mine && head);
+            unsigned late=Simt::WarpBallotSync(mine && !head);
+            if(!lane && base+t<bs){
+                asc_stcg(masks+2*((base+t)/32),early);
+                asc_stcg(masks+2*((base+t)/32)+1,late);
+            }
         }
         const unsigned tag=(live<<18)|(mine<<17)|(head<<16);
         unsigned add=head?1U:(live?65536U:0U),sum=add;
@@ -174,10 +184,13 @@ struct InputGateway : Gateway {
             postNet(1,epoch,tr,false);
         }
     }
-    template<bool Inverse=false>
+    __aicore__ __gm__ uint32_t* getMasks(unsigned source) const {
+        return (__gm__ uint32_t*)(tmp+work.getMasks)+source*2*((c.capacity+31)/32);
+    }
+    template<bool Inverse=false,bool Masks=false>
     __aicore__ void planOrder(unsigned index,unsigned host,__gm__ int32_t* ids) const {
-        Simt::VF_CALL<inputOrder<Inverse>>(Simt::Dim3{T},ids,order(index),
-            (__gm__ uint32_t*)(tmp+work.inputCount)+index,c.bs,host,c.rank,c.inputMode>=3);
+        Simt::VF_CALL<inputOrder<Inverse,Masks>>(Simt::Dim3{T},ids,order(index),
+            (__gm__ uint32_t*)(tmp+work.inputCount)+index,c.bs,host,c.rank,c.inputMode>=3,Masks?getMasks(index):nullptr);
     }
     __aicore__ void packOutgoing(unsigned lane,unsigned lanes) const {
         for(unsigned j=lane;j<4*c.bs;j+=lanes){
@@ -235,7 +248,9 @@ struct InputGateway : Gateway {
         const bool early=c.schedule&EarlyDispatch;
         for(unsigned i=v;i<(early?64U:68U);i+=2*c.cores){
             const unsigned source=i<64?i:c.rank,host=i<64?c.rank/16:i-64;
-            planOrder(i,host,(__gm__ int32_t*)tmp+source*c.bs*K);
+            auto* ids=(__gm__ int32_t*)tmp+source*c.bs*K;
+            if(early && c.bs>=448)planOrder<false,true>(i,host,ids);
+            else planOrder(i,host,ids);
         }
         // In the early schedule only this lane's receiver order is produced here.
         // tileNeeds reads other lanes' orders, so the map publication is still collective.
@@ -243,22 +258,73 @@ struct InputGateway : Gateway {
         if(!early && c.inputMode>=2)packOutgoing(v,2*c.cores);
         if(!(c.schedule&FlowNet)){PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();SyncAll<true>();}
     }
-    __aicore__ unsigned gets(unsigned h,unsigned peer,unsigned wave) const {
-        unsigned s=16*h+v,head=count(s)&65535U,first=0,src=0,n=0,bytes=0;
-        uint64_t origin=h==c.rank/16?l.publish:l.hostInputs+h*l.inputStride;
-        uint64_t dest=l.inputs+l.sourceSlot(s)*l.inputStride;
+    // Visit only this rank's tokens, ordered by their original source index.
+    // A contiguous token run within one wave also occupies contiguous packet
+    // rows. Carry the pending run across word boundaries.
+    template<class Submit>
+    __aicore__ unsigned maskedGets(unsigned source,unsigned wave,const Submit& submit) const {
+        auto* masks=getMasks(source);
+        auto* positions=order(source);
+        const bool compact=c.inputMode>=2 && source/16!=c.rank/16;
+        const unsigned head=compact && wave?(count(source)&65535U):0U;
+        unsigned first=0,pos=0,n=0,bytes=0;
+        for(unsigned w=0;w<(c.bs+31)/32;++w){
+            unsigned bits=ReadGmBypassDCache(masks+2*w+wave);
+            while(bits){
+                const unsigned offset=__builtin_ctz(bits);
+                const unsigned shifted=bits>>offset;
+                const unsigned len=shifted==~0U?32U:unsigned(__builtin_ctz(~shifted));
+                const unsigned token=32*w+offset;
+                if(n && first+n!=token){
+                    submit(first,pos,n);n=0;
+                }
+                if(!n){
+                    first=token;
+                    pos=compact?(ReadGmBypassDCache(positions+token)&65535U)+head:token;
+                }
+                n+=len;bytes+=len*H;
+                const unsigned end=offset+len;
+                bits=end==32?0U:bits&(~0U<<end);
+            }
+        }
+        if(n)submit(first,pos,n);
+        return bytes;
+    }
+    template<class Submit>
+    __aicore__ unsigned scannedGets(unsigned source,unsigned wave,const Submit& submit) const {
+        unsigned head=count(source)&65535U,first=0,src=0,n=0,bytes=0;
         for(unsigned t=0;t<=c.bs;++t){
-            const unsigned x=t<c.bs?ReadGmBypassDCache(order(s)+t):0U;
+            const unsigned x=t<c.bs?ReadGmBypassDCache(order(source)+t):0U;
             bool take=(x&InputMine) && ((x&InputEarly)!=0)==(wave==0);
             if(!take && t<c.bs)continue;
-            unsigned pos=(c.inputMode==1 || h==c.rank/16)?t:(x&65535U)+(wave?head:0);
+            unsigned pos=(c.inputMode==1 || source/16==c.rank/16)?t:(x&65535U)+(wave?head:0);
             if(n && (t!=first+n || pos!=src+n || !take)){
-                aclshmemx_udma_qp_get_nbi<uint8_t,PIPE_S,relaxed>(base+dest+first*H,base+origin+src*H,nullptr,n*H,peer,0);
+                submit(first,src,n);
                 bytes+=n*H;n=0;
             }
             if(take){if(!n){first=t;src=pos;}++n;}
         }
         return bytes;
+    }
+    struct InputGet {
+        GM_ADDR dest;
+        GM_ADDR origin;
+        unsigned peer;
+        __aicore__ void operator()(unsigned t,unsigned pos,unsigned rows) const {
+            aclshmemx_udma_qp_get_nbi<uint8_t,PIPE_S,relaxed>(
+                dest+uint64_t(t)*H,origin+uint64_t(pos)*H,nullptr,rows*H,peer,0);
+        }
+    };
+    __aicore__ unsigned issueGets(unsigned h,unsigned peer,unsigned wave,bool useMasks) const {
+        const unsigned source=16*h+v;
+        const uint64_t origin=h==c.rank/16?l.publish:l.hostInputs+h*l.inputStride;
+        const uint64_t dest=l.inputs+l.sourceSlot(source)*l.inputStride;
+        const InputGet submit{base+dest,base+origin,peer};
+        if(useMasks)return maskedGets(source,wave,submit);
+        return scannedGets(source,wave,submit);
+    }
+    __aicore__ unsigned gets(unsigned h,unsigned peer,unsigned wave) const {
+        return issueGets(h,peer,wave,(c.schedule&EarlyDispatch) && c.bs>=448);
     }
     template<bool Traced>
     __aicore__ void postNet(unsigned wave,unsigned epoch,const StageTrace<Traced>& tr,bool drain) const {
