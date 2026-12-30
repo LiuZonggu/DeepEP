@@ -24,6 +24,24 @@ python3.11 "$D/replay_combine.py" --library "$OUT/build/libliquid_g64.so" --rout
 
 阶段回放使用真实路由、合成 FC2 数据，只对比旧/新本地回包（含原始 scale 字节、空槽、逆序八命中和空 rank）。原生 profiler 的一次同进程 A/B 用于初筛；这个耗时不含跨卡传输，不能替代四机验收。 [2026-12-30 实验记录](COMBINE_BS448_20261230.md)。
 
+**单机验证四机中的机内阶段。** 先用 `npu-smi info` 检查空闲。设 `D=/root/workspace/DeepEP-roce-support/experiments/megamoe/liquid_g64`，`ROUTES` 为包含现场 `bs448-balanced/routes.npy` 和 `bs448-p99/routes.npy` 的绝对目录，`OUT` 为新的绝对结果目录。两次构建须使用与相应运行相同的 CANN/SHMEM 库；若不设置 `SHMEM_ROOT`，运行时将已装 wheel 的 `deep_ep/.libs` 加入 `LD_LIBRARY_PATH`，与 `run_all.sh` 保持一致。
+
+```bash
+bash "$D/build.sh" "$OUT/fold-build" --fold-replay
+for load in balanced p99; do
+  python3.11 "$D/replay_fold.py" --device "${DEVICE:?空闲卡号}" --rank 1 \
+    --library "$OUT/fold-build/libliquid_g64.so" --routes "$ROUTES/bs448-$load/routes.npy" --out "$OUT/fold-$load"
+done
+# 以下命令需要同机 16 卡均空闲
+bash "$D/build.sh" "$OUT/udma-build" --intra-replay
+OMP_NUM_THREADS=1 torchrun --standalone --nproc-per-node=16 "$D/replay_intra.py" \
+  --library "$OUT/udma-build/libliquid_g64.so" --routes "$ROUTES" --out "$OUT/udma"
+```
+
+Fold 的旧、新 VF 使用相同 EP64 四份目录、合成 INT8 回包、scale 和输出地址，均与独立的 rank 升序 BF16 参考逐元素比较。新 VF 在计时内为每个 token 建表。EP16 整核精度另外用 `run_all.sh ... --bs 60 448 512 --accuracy-only` 检查，不能将这条路径的 UBMEM 耗时当作四机 UDMA。
+
+UDMA 专用回放保留 EP64 路由和副本，将四个逻辑主机切片依次映射到同一台的 16 卡；每张卡与 15 个非自身对端使用真实独立的 UDMA QP 0。回传比较固定槽 PUT + 接收重排和按连续地址合并的有效行直写；分发比较全量 PUT 和元数据 PUT + 去重的激活/scale GET。两者互不捆绑，未改生产网关。预先生成的目录和描述符、RoCE、计算及自拷均不计入通信实验；每种方案先预热一次，再采一个样本。空数据链路仍提交标志并确认。对每个逻辑切片分别取 16 卡的最大本地跨度（数据开始前已双向集合），不能把四个切片的时间相加估算 EP64。结果保存每卡数据校验、原始设备周期、每条链路字节/请求数、提交及 quiet 用时、等待对端用时和提交/轮询所在 AIV；物理 SQ/CQ 位置、网卡线速未采集。
+
 参考：[DeepGEMM low-latency 调度](https://github.com/deepseek-ai/DeepGEMM-Ascend/blob/fd5d22d/deep_gemm/include/deep_gemm/mega_moe.hpp)；[EP64 case4 网关协议](https://github.com/yunxing520/DeepEP/blob/3871871bb7bbe06fe6acdc88157c7981ce1eacab/experiments/megamoe/EP64_PIPELINE.md)。两者没有替代本用例的 G64 权重解码或黄金数值顺序。
 
 **运行。** 四台机器的 `test_megamoe` 容器使用相同提交、CANN、torch 和 torch_npu；每台 16 张卡，先运行 `npu-smi info` 检查空闲。使用 Python 3.11 和带 HNS_1825、直连 UDMA、固定设备元数据的 SHMEM SDK（默认复用已安装 DeepEP wheel 中的 SDK，也可指定相同版本的 `SHMEM_ROOT`）。SDK 以 HCCL 广播的唯一 ID 初始化。启动时检查四个不同 Linux 主机、每机连续 16 个 rank、15 个机内 UDMA 对端及 3 个跨机 RoCE 网关；检查失败即退出，不回退为跨机 UBMEM。构建时会离线验证五个 BS 的全部 64×64 对源卡和专家卡的分发、回传地址。启动前在四台设置相同的 `MASTER_ADDR`（第 0 台可达地址）、`MASTER_PORT`、`RUN_ID`（新的结果目录名），各台分别设置 `NODE_RANK=0/1/2/3`。然后各台同时执行同一条命令：
