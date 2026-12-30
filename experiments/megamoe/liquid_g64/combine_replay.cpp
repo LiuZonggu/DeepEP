@@ -9,10 +9,10 @@ __mix__(0,1) __global__ __aicore__ void combine_replay(GM_ADDR dest,GM_ADDR ids,
     const unsigned v=GetBlockIdx(),stride=GatewayLayout(c).returnStride;
     if constexpr(Live)Simt::VF_CALL<combineHits<true>>(Simt::Dim3{T},(__gm__ uint64_t*)dest,(__gm__ int32_t*)ids,
         (__gm__ float*)weights,(__gm__ uint32_t*)inverse,(__gm__ uint32_t*)pairs,(__gm__ int32_t*)dots,
-        (__gm__ float*)xs,(__gm__ float*)channel,uint64_t(0),stride,c,v,nr,2*c.cores);
+        (__gm__ float*)xs,(__gm__ float*)channel,uint64_t(0),stride,c,v,nr,2*c.cores,(__gm__ uint32_t*)nullptr);
     else Simt::VF_CALL<combine<true>>(Simt::Dim3{T},(__gm__ uint64_t*)dest,(__gm__ int32_t*)ids,
         (__gm__ float*)weights,(__gm__ uint32_t*)inverse,(__gm__ int32_t*)dots,(__gm__ float*)xs,
-        (__gm__ float*)channel,uint64_t(0),stride,c,v);
+        (__gm__ float*)channel,uint64_t(0),stride,c,v,(__gm__ uint32_t*)nullptr);
 #endif
 }
 }

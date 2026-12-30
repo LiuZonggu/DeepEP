@@ -51,7 +51,23 @@ def link_load(stage,rank,peer,bs,links,hosts):
     return live,live,align((bs+1)*4)+record*live,1
 
 
-def rank_trace(rank,events,bs,links,hosts):
+def direct_return_counts(ids):
+    dst=physical_ids(ids)//P
+    counts=np.zeros((64,64),dtype=np.int64)
+    for host in range(4):
+        ranks=np.arange(host*16,(host+1)*16)
+        contributes=(dst[...,None]==ranks).any(2)  # [source,token,executing lane]
+        n=contributes.sum(2); before=n.cumsum(1)-n
+        positions=before[...,None]+contributes.cumsum(2)-contributes
+        for src in range(64):
+            gateway=host*16+src%16
+            for lane in range(16):
+                rows=positions[src,contributes[src,:,lane],lane]
+                counts[ranks[lane],gateway]+=int(bool(len(rows)))+np.count_nonzero(np.diff(rows)!=1)
+    return counts
+
+
+def rank_trace(rank,events,bs,links,hosts,direct=None):
     groups=defaultdict(list); by_stage={}
     cube=[]; net=[]; peer_wait=[]; barrier=[]; cube_tail=[]; early_net=[]; first_combine=[]; tail_combine=[]
     for e in events:
@@ -86,6 +102,8 @@ def rank_trace(rank,events,bs,links,hosts):
         early_us=early["dur"] if early else 0
         size+=early_bytes;dur+=early_us
         live,slots,predicted,requests=link_load(stage,rank,peer,bs,links,hosts)
+        if direct is not None and stage=="ReturnUDMA":
+            slots=live;predicted=live*4160;requests=int(direct[rank,peer])
         transfers.append({"发送rank":rank,"对端rank":peer,"阶段":stage,"传输":a["transport"],"QP":a["qp"],
             "发起及quiet核组":a["group"],"AIV":a["engine"],"数据PUT数":requests,"数据请求B(设备)":size,
             "前半UDMA字节":early_bytes,"前半UDMA提交至quiet_us":early_us,
@@ -110,6 +128,7 @@ def write_case(folder,result):
     if ids.shape!=(64,bs,8) or hashlib.sha256(np.ascontiguousarray(ids,dtype="<i4").tobytes()).hexdigest()!=result["routing"]["route_sha256"]:
         raise ValueError("Saved logical routes do not match the measured case")
     links,hosts=traffic_counts(ids)
+    direct=direct_return_counts(ids) if result.get("direct_return") else None
     doc=json.loads((folder/"pipeline.json").read_text())
     meta=doc["otherData"]; grouped=defaultdict(list)
     for e in doc["traceEvents"]:
@@ -124,7 +143,7 @@ def write_case(folder,result):
             "release_skew_us":details[0]["clock"][j][1]/meta["cycles_per_us"]} for j in range(6)]
     ranks=[]; stages=[]; transfers=[]
     for rank,p in enumerate(details):
-        st,tr,t=rank_trace(rank,grouped[rank],bs,links,hosts)
+        st,tr,t=rank_trace(rank,grouped[rank],bs,links,hosts,direct)
         if len(tr)!=36:raise ValueError(f"EP64 rank {rank}: expected 36 directed non-self gateway phases, got {len(tr)}")
         stages.extend(st); transfers.extend(tr)
         rows=p["slot_rows"]; mtiles=sum((x+255)//256 for x in rows)

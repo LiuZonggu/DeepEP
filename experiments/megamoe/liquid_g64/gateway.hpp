@@ -12,11 +12,28 @@ struct Gateway {
     GatewayLayout l;
     Shape c;
     unsigned v;
+    __aicore__ unsigned putLive(__gm__ uint32_t* map,unsigned peer,unsigned h) const {
+        if(peer==c.rank)return 0; // Combine wrote directly into this gateway's outgoing packet.
+        auto* slots=map+2*(16*h+v)*c.bs;
+        unsigned bytes=0,from=0,to=0,len=0;
+        for(unsigned t=0;t<=c.bs;++t){
+            unsigned src=t<c.bs?AscendC::ReadGmBypassDCache(slots+2*t):~0U;
+            if(src==~0U && t<c.bs)continue;
+            unsigned dst=t<c.bs?AscendC::ReadGmBypassDCache(slots+2*t+1):0;
+            if(len && (src!=from+len || dst!=to+len || t==c.bs)){
+                aclshmemx_udma_qp_put_nbi<uint8_t,PIPE_S,relaxed>(base+to,base+from,nullptr,len,peer,0);
+                bytes+=len;len=0;
+            }
+            if(t<c.bs){if(!len){from=src;to=dst;}len+=H+64;}
+        }
+        return bytes;
+    }
     template<bool Traced>
-    __aicore__ void earlyReturn(const StageTrace<Traced>& trace) const {
+    __aicore__ void earlyReturn(const StageTrace<Traced>& trace,__gm__ uint32_t* map) const {
         const unsigned peer=l.peer(2,c.rank,v);
         trace.begin(Stage::ReturnUDMAFirst);unsigned bytes=0;
         for(unsigned h=0;h<2;++h){
+            if(map){bytes+=putLive(map,peer,h);continue;}
             auto part=l.transfer(2,c.rank,v,h,c.bs,0);
             if(peer==c.rank)copyBytes(base+part.dst,base+part.src,part.len);
             else aclshmemx_udma_qp_put_nbi<uint8_t,PIPE_S,relaxed>(
@@ -27,7 +44,7 @@ struct Gateway {
         trace.end(Stage::ReturnUDMAFirst);trace.bytes(Stage::ReturnUDMAFirst,bytes);
     }
     template<bool Traced>
-    __aicore__ void exchange(unsigned phase,unsigned epoch,const StageTrace<Traced>& trace,unsigned first=0) const {
+    __aicore__ void exchange(unsigned phase,unsigned epoch,const StageTrace<Traced>& trace,unsigned first=0,__gm__ uint32_t* map=nullptr) const {
         using namespace AscendC;
         PipeBarrier<PIPE_ALL>(); DataSyncBarrier<MemDsbT::DDR>(); SyncAll<true>();
         const bool local=l.local(phase);
@@ -40,8 +57,11 @@ struct Gateway {
             auto* ub=reinterpret_cast<__ubuf__ uint8_t*>(1024);
             unsigned dataBytes=0;
             for(unsigned h=first;h<(phase==2?4U:1U);++h){
-                const unsigned live=phase==3?ReadGmBypassDCache((__gm__ uint32_t*)(base+l.send+v*l.packedStride)+c.bs):0;
-                const auto part=l.transfer(phase,c.rank,v,h,c.bs,live);
+                if(phase==2 && map){dataBytes+=putLive(map,peer,h);continue;}
+                const auto packet=c.directReturn?l.finalPacket(v,c.rank/16):l.send+v*l.packedStride;
+                const unsigned live=phase==3?ReadGmBypassDCache((__gm__ uint32_t*)(base+packet)+c.bs):0;
+                auto part=l.transfer(phase,c.rank,v,h,c.bs,live);
+                if(phase==3 && c.directReturn){if(v==me)continue;part.src=packet;}
                 if constexpr(Traced)dataBytes+=part.len;
                 if(v==me)copyBytes(base+part.dst,base+part.src,part.len);
                 else if(local)aclshmemx_udma_qp_put_nbi<uint8_t,PIPE_S,relaxed>(

@@ -12,7 +12,7 @@ inline int physicalId(int logical,unsigned source,unsigned world){
     if(unsigned(logical)==(source^1U)*E)return source*P+E;
     return (unsigned(logical)/E)*P+unsigned(logical)%E;
 }
-struct Shape { uint32_t world, rank, bs, capacity, cores, weights; };
+struct Shape { uint32_t world, rank, bs, capacity, cores, weights, directReturn; };
 #ifdef __NPU_DEVICE__
 #define G64_HD __aicore__ inline
 #else
@@ -20,7 +20,7 @@ struct Shape { uint32_t world, rank, bs, capacity, cores, weights; };
 #endif
 G64_HD uint64_t align(uint64_t v) { return (v+511)/512*512; }
 struct Layout {
-    uint64_t ids, probs, inputs, returns, wire, bins, starts, rows, inverse, a1, s1, a2, s2, dots, staged, scratch;
+    uint64_t ids, probs, inputs, returns, wire, bins, starts, rows, inverse, a1, s1, a2, s2, dots, staged, returnMap, scratch;
     G64_HD explicit Layout(Shape c) {
         uint64_t tokens=uint64_t(c.world)*c.capacity, hits=tokens*K;
         ids=align((c.world+2*c.cores)*64); probs=ids+align(c.capacity*K*4);
@@ -31,7 +31,8 @@ struct Layout {
         a2=s1+align(hits*4); s2=a2+hits*I; dots=s2+align(hits*4);
         staged=dots+hits*H*4;
         // A token can hit a given expert only once in its distinct TopK.
-        scratch=staged+P*((tokens+31)/32)*32*sizeof(uint32_t);
+        returnMap=staged+P*((tokens+31)/32)*32*sizeof(uint32_t);
+        scratch=returnMap+2*tokens*sizeof(uint32_t);
     }
 };
 struct GatewayLayout {
@@ -45,6 +46,9 @@ struct GatewayLayout {
         if(phase==1)return {hostInputs,inputs+me*4*inputStride,4*inputStride};
         if(phase==2)return {send+(v*4+h)*returnStride,hostReturns+(h*16+me)*returnStride,bs*(H+64)};
         return {send+v*packedStride,returns+me*packedStride,header+live*(H+64)};
+    }
+    G64_HD uint64_t finalPacket(unsigned h,unsigned host) const {
+        return (h==host?returns:hostReturns)+h*packedStride;
     }
     uint64_t flags,publish,hostInputs,inputs,send,hostReturns,returns,bytes;
     uint32_t inputStride,returnStride,header,packedStride;

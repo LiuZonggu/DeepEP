@@ -11,7 +11,7 @@ H, I, K = 4096, 1536, 8
 
 
 class Shape(C.Structure):
-    _fields_ = [(f, C.c_uint32) for f in ("world", "rank", "bs", "capacity", "cores", "weights")]
+    _fields_ = [(f, C.c_uint32) for f in ("world", "rank", "bs", "capacity", "cores", "weights", "direct_return")]
 
 
 def exchange_partner(tensor):
@@ -69,12 +69,14 @@ class Plan:
         self.lib.g64_starts_offset.restype=C.c_uint64
         off=self.lib.g64_starts_offset(self.shape(capacity))
         self.slot_starts=self.scratch[off:off+4*(E+2)].view(torch.int32)
+        self.direct_return=os.getenv('G64_DIRECT_RETURN','0')=='1' and self.world==64
         self.gateway=self.mailbox=0
         if self.world==64:
             boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip()
             visible=os.environ.get("ASCEND_RT_VISIBLE_DEVICES","")
             ranks=[None]*64
-            dist.all_gather_object(ranks,(boot,visible,self.device.index))
+            dist.all_gather_object(ranks,(boot,visible,self.device.index,self.direct_return))
+            if len({r[3:] for r in ranks})!=1:raise ValueError('EP64 gateway options differ across ranks')
             hosts={r[0] for r in ranks}
             for first in range(0,64,16):
                 block=ranks[first:first+16]
@@ -138,6 +140,7 @@ class Plan:
         args=(C.c_void_p*(len(buffers)+1))(base,*(t.data_ptr() for t in buffers))
         shape=self.shape(bs)
         shape.weights=mode1|(mode2<<2)
+        shape.direct_return=self.direct_return
         if stamps is not None:
             if self.world!=64:raise ValueError("Gateway pipeline tracing requires EP64")
             self.lib.g64_trace_stages.restype=C.c_char_p

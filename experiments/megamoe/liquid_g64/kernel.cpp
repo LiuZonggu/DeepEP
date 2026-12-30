@@ -141,7 +141,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void activation(__gm__ int32_t* do
     Simt::ThreadFence();
 }
 template<bool Network>
-__simt_callee__ inline __gm__ int8_t* returnPacket(__gm__ uint64_t* peers,uint64_t returned,unsigned stride,Shape c,unsigned tok){
+__simt_callee__ inline __gm__ int8_t* returnPacket(__gm__ uint64_t* peers,uint64_t returned,unsigned stride,Shape c,unsigned tok,__gm__ uint32_t* map){
+    if constexpr(Network)if(map)return (__gm__ int8_t*)peers+asc_ldcg(map+2*tok);
     return Network?(__gm__ int8_t*)((GM_ADDR)peers+returned+
             uint64_t((tok/c.bs%16)*4+tok/c.bs/16)*stride+(tok%c.bs)*(H+64)):
             (__gm__ int8_t*)(peers[tok/c.bs]+returned+(uint64_t(c.rank)*c.capacity+tok%c.bs)*(H+64));
@@ -149,7 +150,7 @@ __simt_callee__ inline __gm__ int8_t* returnPacket(__gm__ uint64_t* peers,uint64
 template<bool Network>
 __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void combine(__gm__ uint64_t* peers,__gm__ int32_t* ids,
     __gm__ float* weights,__gm__ uint32_t* inverse,__gm__ int32_t* dots,__gm__ float* xs,
-    __gm__ float* channel,uint64_t returned,unsigned stride,Shape c,unsigned v){
+    __gm__ float* channel,uint64_t returned,unsigned stride,Shape c,unsigned v,__gm__ uint32_t* map){
     unsigned tid=Simt::GetThreadIdx<0>(),lane=tid%32;
     for(unsigned tok=v*8+tid/32;tok<c.world*c.bs;tok+=2*c.cores*8){
         unsigned slots[K],n=0;
@@ -159,7 +160,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void combine(__gm__ uint64_t* peer
             }
         }
         if(!n)continue;
-        auto* dst=returnPacket<Network>(peers,returned,stride,c,tok);
+        auto* dst=returnPacket<Network>(peers,returned,stride,c,tok,map);
         float vals[H/32],peak=0.f;
         for(unsigned j=0;j<H/32;++j){unsigned col=j*32+lane;float sum=0.f;
             for(unsigned z=0;z<n;++z){auto pos=tok*K+slots[z],r=asc_ldcg(inverse+pos),e=unsigned(ids[pos])%P;
@@ -178,7 +179,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void combine(__gm__ uint64_t* peer
 template<bool Network,int Half=-1>
 __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void combineHits(__gm__ uint64_t* peers,__gm__ int32_t* ids,
     __gm__ float* weights,__gm__ uint32_t* inverse,__gm__ uint32_t* pairs,__gm__ int32_t* dots,
-    __gm__ float* xs,__gm__ float* channel,uint64_t returned,unsigned stride,Shape c,unsigned v,unsigned nr,unsigned workers){
+    __gm__ float* xs,__gm__ float* channel,uint64_t returned,unsigned stride,Shape c,unsigned v,unsigned nr,unsigned workers,__gm__ uint32_t* map){
     constexpr unsigned W=32, cols=H/T;
     static_assert(H%T==0 && T%W==0 && T/W<=W && K<=W);
     const unsigned t=Simt::GetThreadIdx<0>(),lane=t%W;
@@ -215,7 +216,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void combineHits(__gm__ uint64_t* 
         if(lane==0)warpPeak[t/W]=peak;
         Simt::ThreadBarrier();
         const float scale=Simt::WarpReduceMaxSync(lane<T/W?warpPeak[lane]:0.f)/127.f;
-        auto* dst=returnPacket<Network>(peers,returned,stride,c,tok);
+        auto* dst=returnPacket<Network>(peers,returned,stride,c,tok,map);
         if(t==0)*(__gm__ float*)(dst+H)=scale;
         const float d=Simt::Max(scale,1.e-30f);
         #pragma unroll
@@ -226,7 +227,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void combineHits(__gm__ uint64_t* 
 // Directory entry = [exclusive row offset:16 | contributing local ranks:16].
 // Each gateway has the original TopK list, so this prefix needs no peer counts.
 __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void returnDirectory(__gm__ int32_t* ids,
-    __gm__ uint32_t* dir,unsigned bs,unsigned host){
+    __gm__ uint32_t* dir,unsigned bs,unsigned host,__gm__ uint32_t* map,unsigned me,unsigned src,unsigned dst,bool self){
     const unsigned t=Simt::GetThreadIdx<0>(),lane=t%32,warp=t/32;
     __ubuf__ uint32_t totals[T/32];
     unsigned carry=0;
@@ -236,7 +237,10 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void returnDirectory(__gm__ int32_
             unsigned dst=unsigned(asc_ldcg(ids+tok*K+j))/P;
             if(dst/16==host)mask|=1U<<(dst%16);
         }
-        const unsigned n=Simt::Popc(mask);
+        // Two independent prefixes: total host rows (low) and this sender's rows (high).
+        // Each total is <= 8*512, so adding prefixes cannot carry between fields.
+        const unsigned bit=1U<<me;
+        const unsigned n=Simt::Popc(mask)+(map && (mask&bit)?65536U:0U);
         unsigned scan=n;
         for(unsigned step=1;step<32;step*=2){
             unsigned prev=Simt::WarpShflUpSync(scan,step);
@@ -250,10 +254,19 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void returnDirectory(__gm__ int32_
             if(w<warp)before+=subtotal;
             carry+=subtotal;
         }
-        if(tok<bs)asc_stcg(dir+tok,((before+scan-n)<<16)|mask);
+        if(tok<bs){
+            const unsigned prefix=before+scan-n;
+            if(dir)asc_stcg(dir+tok,(prefix<<16)|mask);
+            if(map){
+                unsigned to=dst+((prefix&65535U)+Simt::Popc(mask&(bit-1)))*(H+64);
+                unsigned from=self?to:src+(prefix>>16)*(H+64);
+                asc_stcg(map+2*tok,(mask&bit)?from:~0U);
+                asc_stcg(map+2*tok+1,(mask&bit)?to:~0U);
+            }
+        }
         Simt::ThreadBarrier();
     }
-    if(!t)asc_stcg(dir+bs,carry);
+    if(!t && dir)asc_stcg(dir+bs,carry&65535U);
     Simt::ThreadFence();
 }
 template<bool Network>
@@ -344,6 +357,7 @@ __aicore__ inline void fc2Return(GM_ADDR peersAddr,GM_ADDR tmp,GM_ADDR w2,GM_ADD
     auto* scales=(__gm__ float*)(tmp+l.s2);auto* channels=(__gm__ float*)ch2;
     Gateway gw{Network?peersAddr:(GM_ADDR)peers[c.rank],GatewayLayout(c),c,v};
     const uint64_t ret=Network?gw.l.send:l.returns;
+    auto* map=Network && c.directReturn?(__gm__ uint32_t*)(tmp+l.returnMap):nullptr;
 #endif
     trace.begin(Stage::FC2);
     Project<I,H,Wave?0:-1>((__gm__ int8_t*)(tmp+l.a2),w2,m2,starts,dots,P,c.cores,cut,c.weights>>2);
@@ -359,7 +373,7 @@ __aicore__ inline void fc2Return(GM_ADDR peersAddr,GM_ADDR tmp,GM_ADDR w2,GM_ADD
         else{
             trace.begin(Stage::CombineQuant);
             Simt::VF_CALL<combineHits<Network,0>>(Simt::Dim3{T},peers,ids,weights,inv,pairs,dots,scales,
-                channels,ret,gw.l.returnStride,c,v-2*projectionPairs,nr,workers-2*projectionPairs);
+                channels,ret,gw.l.returnStride,c,v-2*projectionPairs,nr,workers-2*projectionPairs,map);
             trace.end(Stage::CombineQuant);
         }
         PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();
@@ -370,22 +384,22 @@ __aicore__ inline void fc2Return(GM_ADDR peersAddr,GM_ADDR tmp,GM_ADDR w2,GM_ADD
     if constexpr(Wave){
         // Each peer's QP stays on its original AIV. First two host segments cannot
         // overlap the last two; the single commit is sent only after both waves.
-        if(Network && v<16)gw.earlyReturn(trace);
+        if(Network && v<16)gw.earlyReturn(trace,map);
         else{
             trace.begin(Stage::CombineTail);
             Simt::VF_CALL<combineHits<Network,1>>(Simt::Dim3{T},peers,ids,weights,inv,pairs,dots,scales,
-                channels,ret,gw.l.returnStride,c,Network?v-16:v,nr,Network?workers-16:workers);
+                channels,ret,gw.l.returnStride,c,Network?v-16:v,nr,Network?workers-16:workers,map);
             trace.end(Stage::CombineTail);
         }
     }else{
         trace.begin(Stage::CombineQuant);
         if constexpr(Chunks>1)
             Simt::VF_CALL<combineHits<Network>>(Simt::Dim3{T},peers,ids,weights,inv,pairs,dots,scales,
-                channels,ret,gw.l.returnStride,c,v,nr,workers);
-        else Simt::VF_CALL<combine<Network>>(Simt::Dim3{T},peers,ids,weights,inv,dots,scales,channels,ret,gw.l.returnStride,c,v);
+                channels,ret,gw.l.returnStride,c,v,nr,workers,map);
+        else Simt::VF_CALL<combine<Network>>(Simt::Dim3{T},peers,ids,weights,inv,dots,scales,channels,ret,gw.l.returnStride,c,v,map);
         trace.end(Stage::CombineQuant);
     }
-    if constexpr(Network)gw.exchange(2,epoch,trace,Wave?2:0);
+    if constexpr(Network)gw.exchange(2,epoch,trace,Wave?2:0,map);
 #endif
 #endif
 }
@@ -456,6 +470,17 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
     if(!v)Simt::VF_CALL<prefix<Chunks>>(Simt::Dim3{T},bins,starts);
     SyncAll<true>(); Simt::VF_CALL<route<Chunks,true>>(Simt::Dim3{T},(__gm__ int32_t*)tmp,bins,pairs,inv,(__gm__ uint32_t*)(tmp+l.staged),starts,c,v);
     SyncAll<true>();trace.end(Stage::BuildRoutes);
+    if constexpr(Network)if(c.directReturn){
+        trace.begin(Stage::DirectDirectory);
+        for(unsigned s=v;s<c.world;s+=workers){
+            const unsigned h=s/16;const bool self=s%16==c.rank%16;
+            unsigned pkt=gw.l.finalPacket(h,c.rank/16);
+            Simt::VF_CALL<returnDirectory>(Simt::Dim3{T},(__gm__ int32_t*)tmp+s*c.bs*K,
+                self?(__gm__ uint32_t*)(wire+pkt):nullptr,c.bs,c.rank/16,(__gm__ uint32_t*)(tmp+l.returnMap)+2*s*c.bs,
+                c.rank%16,unsigned(gw.l.send+gw.l.sourceSlot(s)*gw.l.returnStride),pkt+gw.l.header,self);
+        }
+        trace.end(Stage::DirectDirectory);
+    }
     trace.begin(Stage::GatherRows);
     unsigned nr=ReadGmBypassDCache(starts+P);
     for(unsigned r=v;r<nr;r+=workers){unsigned tok=ReadGmBypassDCache(pairs+2*r)/K;
@@ -487,25 +512,27 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
     fc2Return<Chunks,Network,Wave>(peersAddr,tmp,w2,m2,ch2,c,epoch,trace);
 #ifdef __DAV_C310_VEC__
     if constexpr(Network){
-        if(v<4){
-            trace.begin(Stage::ReturnDirectory);
-            const unsigned source=v*16+c.rank%16;
-            auto* dir=(__gm__ uint32_t*)(wire+gw.l.send+v*gw.l.packedStride);
-            Simt::VF_CALL<returnDirectory>(Simt::Dim3{T},(__gm__ int32_t*)tmp+source*c.bs*K,dir,c.bs,c.rank/16);
-            trace.end(Stage::ReturnDirectory);
+        if(!c.directReturn){
+            if(v<4){
+                trace.begin(Stage::ReturnDirectory);
+                const unsigned source=v*16+c.rank%16;
+                auto* dir=(__gm__ uint32_t*)(wire+gw.l.send+v*gw.l.packedStride);
+                Simt::VF_CALL<returnDirectory>(Simt::Dim3{T},(__gm__ int32_t*)tmp+source*c.bs*K,dir,c.bs,c.rank/16,(__gm__ uint32_t*)nullptr,0U,0U,0U,false);
+                trace.end(Stage::ReturnDirectory);
+            }
+            SyncAll<true>();
+            trace.begin(Stage::PackReturn);
+            for(unsigned j=v;j<4*c.bs;j+=workers){
+                const unsigned h=j/c.bs,t=j%c.bs;
+                auto* pkt=wire+gw.l.send+h*gw.l.packedStride;
+                unsigned entry=ReadGmBypassDCache((__gm__ uint32_t*)pkt+t);
+                unsigned row=entry>>16,mask=entry&65535;
+                for(unsigned lane=0;mask;++lane,mask>>=1)if(mask&1)
+                    copyBytes(pkt+gw.l.header+(row++)*(H+64),
+                        wire+gw.l.hostReturns+(h*16+lane)*gw.l.returnStride+t*(H+64),H+64);
+            }
+            trace.end(Stage::PackReturn);
         }
-        SyncAll<true>();
-        trace.begin(Stage::PackReturn);
-        for(unsigned j=v;j<4*c.bs;j+=workers){
-            const unsigned h=j/c.bs,t=j%c.bs;
-            auto* pkt=wire+gw.l.send+h*gw.l.packedStride;
-            unsigned entry=ReadGmBypassDCache((__gm__ uint32_t*)pkt+t);
-            unsigned row=entry>>16,mask=entry&65535;
-            for(unsigned lane=0;mask;++lane,mask>>=1)if(mask&1)
-                copyBytes(pkt+gw.l.header+(row++)*(H+64),
-                    wire+gw.l.hostReturns+(h*16+lane)*gw.l.returnStride+t*(H+64),H+64);
-        }
-        trace.end(Stage::PackReturn);
         gw.exchange(3,epoch,trace);
     }else rankBarrier(peers,c,v);
     trace.begin(Stage::FoldBF16);

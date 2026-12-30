@@ -54,6 +54,17 @@ class Optimization(unittest.TestCase):
         self.assertEqual(link_load("ReturnRoCE",16,0,bs,links,hosts),(2*bs,2*bs,512+2*bs*4160,1))
         self.assertEqual(link_load("ReturnRoCE",48,0,bs,links,hosts),(0,0,512,1))
 
+    def test_direct_return_coalesces_different_tokens_in_host_rank_order(self):
+        from optimization import direct_return_counts
+        # Source lane 0 alternates between an exclusive contributor and two contributors.
+        ids=np.full((64,4,8),-1,np.int32)
+        ids[0,0,:2]=[12,13];ids[0,1,0]=30;ids[0,2,:2]=[11,22];ids[0,3,0]=12
+        # Host 0 directory rows: [r1, r3, r1,r2, r1]. r1's three sends are disjoint.
+        counts=direct_return_counts(ids)
+        self.assertEqual((counts[1,0],counts[2,0],counts[3,0]),(3,1,1))
+        ids[0,1,:]=-1
+        self.assertEqual(direct_return_counts(ids)[1,0],2)
+
     def test_wave_charges_all_bytes_and_only_real_overlap(self):
         from optimization import rank_trace
         bs=4; ids=np.tile(np.arange(8,dtype=np.int32)+160,(64,bs,1));links,hosts=traffic_counts(ids)
