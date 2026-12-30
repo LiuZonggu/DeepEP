@@ -9,15 +9,16 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void inputOrder(__gm__ int32_t* id
     unsigned t=Simt::GetThreadIdx<0>(),lane=t%32,warp=t/32,carry=0;
     __ubuf__ unsigned totals[T/32];
     for(unsigned base=0;base<bs;base+=T){
-        unsigned tok=base+t,tag=0;
+        unsigned tok=base+t,head=0,mine=0,live=0;
         if(tok<bs)for(unsigned k=0;k<K;++k){
             unsigned id=unsigned(asc_ldcg(ids+tok*K+k)),r=id/P;
             if(r/16!=host)continue;
-            tag|=InputLive;
-            if(!split || id%P==0)tag|=InputEarly;
-            if(r==rank)tag|=InputMine;
+            live=1U;
+            head|=unsigned(!split || id==r*P);
+            mine|=unsigned(r==rank);
         }
-        unsigned add=(tag&InputEarly)?1U:(tag?65536U:0U),sum=add;
+        const unsigned tag=(live<<18)|(mine<<17)|(head<<16);
+        unsigned add=head?1U:(live?65536U:0U),sum=add;
         for(unsigned s=1;s<32;s*=2){unsigned x=Simt::WarpShflUpSync(sum,s);if(lane>=s)sum+=x;}
         if(lane==31)totals[warp]=sum;
         Simt::ThreadBarrier();
@@ -27,6 +28,23 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void inputOrder(__gm__ int32_t* id
         Simt::ThreadBarrier();
     }
     if(!t)asc_stcg(count,carry);
+    Simt::ThreadFence();
+}
+
+// For each real M block, record which gateway lanes owe first- or second-phase rows.
+__simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void tileNeeds(__gm__ uint32_t* pairs,__gm__ uint32_t* maps,
+    __gm__ uint32_t* needs,__gm__ uint32_t* ready,unsigned row,unsigned n,unsigned bs){
+    unsigned t=Simt::GetThreadIdx<0>(),mask=0;
+    if(t<n){
+        unsigned tok=asc_ldcg(pairs+2*(row+t))/K;
+        bool late=!(asc_ldcg(maps+tok)&InputEarly);
+        mask=1U<<((tok/bs)%16+(late?16U:0U));
+    }
+    for(unsigned d=16;d;d>>=1)mask|=Simt::WarpShflXorSync(mask,d);
+    __ubuf__ unsigned warps[T/32];
+    if(t%32==0)warps[t/32]=mask;
+    Simt::ThreadBarrier();
+    if(!t){mask=0;for(unsigned j=0;j<T/32;++j)mask|=warps[j];asc_stcg(needs,mask);asc_stcg(ready,0U);}
     Simt::ThreadFence();
 }
 
@@ -172,6 +190,46 @@ struct InputGateway : Gateway {
         }
         tr.end(st);tr.bytes(st,bytes);
         if(peer!=c.rank){tr.begin(wt);wait(Ack0+wave,v,epoch);tr.end(wt);}
+    }
+    // Map construction and publication use identical ownership. No tile is shared by two AIVs.
+    template<bool Build,bool Traced>
+    __aicore__ void tiles(unsigned wave,unsigned epoch,const StageTrace<Traced>& tr) const {
+        auto* starts=(__gm__ uint32_t*)(tmp+work.starts);
+        auto* needs=(__gm__ uint32_t*)(tmp+work.needs);
+        auto* seals=(__gm__ uint32_t*)(tmp+work.ready);
+        unsigned serial=0;bool first=true;
+        for(unsigned e=0;e<P;++e){
+            unsigned begin=ReadGmBypassDCache(starts+e),end=ReadGmBypassDCache(starts+e+1),nb=(end-begin+255)/256;
+            const unsigned owners=Build?2*c.cores:16U;
+            for(unsigned b=(v+owners-serial%owners)%owners;b<nb;b+=owners){
+                unsigned index=e*work.tileStride+b,row=begin+256*b,n=end-row<256?end-row:256;
+                if constexpr(Build){
+                    Simt::VF_CALL<tileNeeds>(Simt::Dim3{T},(__gm__ uint32_t*)(tmp+work.rows),order(0),
+                                             needs+index,seals+index,row,n,c.bs);
+                }else{
+                    unsigned mask=ReadGmBypassDCache(needs+index);
+                    if(bool(mask>>16)!=bool(wave))continue;
+                    while(mask){
+                        unsigned bit=__builtin_ctz(mask);mask&=mask-1;
+                        wait(Got0+bit/16,bit%16,epoch);
+                    }
+                    if(first)tr.begin(wave?Stage::FirstLateSeal:Stage::FirstEarlySeal);
+                    for(unsigned i=0;i<n;++i)gather(row+i);
+                    PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();
+                    WriteGmBypassDCache(seals+index,epoch);
+                    if(first)tr.end(wave?Stage::FirstLateSeal:Stage::FirstEarlySeal);
+                    first=false;
+                }
+            }
+            serial+=nb;
+        }
+    }
+    template<bool Traced>
+    __aicore__ void stream(unsigned epoch,const StageTrace<Traced>& tr) const {
+        for(unsigned wave=0;wave<2;++wave){
+            payload(wave,epoch,tr);mark(Got0+wave,v,epoch);
+            tiles<false>(wave,epoch,tr);
+        }
     }
     __aicore__ void gather(unsigned r) const {
         auto* pairs=(__gm__ uint32_t*)(tmp+work.rows);

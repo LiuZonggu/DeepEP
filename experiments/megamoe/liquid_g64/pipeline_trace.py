@@ -11,7 +11,8 @@ GATEWAYS = {"DispatchRoCE": ("Dispatch", False), "DispatchUDMA": ("Dispatch", Tr
 INPUT_NET={"InputMetaRoCE":("输入元数据",False),"InputMetaUDMA":("输入元数据",True),
            "InputTailRoCE":("后段输入",False),"InputTailUDMA":("后段输入",True)}
 WAVE_STAGES={"ReturnUDMAFirst","FC2Tail","WaitFC2Tail","CombineTail"}
-LABELS = {"InputPlan":"输入分桶和紧凑打包","InputGrant":"发布并等待首段读授权","InputTailGrant":"发布并等待后段读授权","DirectDirectory":"有效回包目录与地址","FC2Tail":"后半批 FC2","WaitFC2Tail":"等待两波任务交接","CombineTail":"后半批卡内加权 + INT8 量化","Publish":"Dispatch 输入打包", "ReadMetadata":"读取路由元数据",
+LABELS = {"InputStream":"输入生产核","FirstEarlySeal":"首个完整早段 M 块","FirstLateSeal":"首个完整后段 M 块",
+          "FC1FirstTile":"FC1 首个已就绪的输出块","InputPlan":"输入分桶和紧凑打包","InputGrant":"发布并等待首段读授权","InputTailGrant":"发布并等待后段读授权","DirectDirectory":"有效回包目录与地址","FC2Tail":"后半批 FC2","WaitFC2Tail":"等待两波任务交接","CombineTail":"后半批卡内加权 + INT8 量化","Publish":"Dispatch 输入打包", "ReadMetadata":"读取路由元数据",
           "BuildRoutes":"路由计数 / 前缀和 / 建表", "GatherRows":"收集专家输入行", "RoutedFC1":"路由专家 FC1",
           "SwiGLUQuant":"SwiGLU + INT8 量化", "FC2":"FC2", "CombineQuant":"卡内加权 + INT8 量化",
           "ReturnDirectory":"回传目录", "PackReturn":"回传行打包", "FoldBF16":"按执行 rank 归并 → BF16",
@@ -53,8 +54,11 @@ def write_trace(folder, names, stamps, clocks, *, bs, load, cycles_per_us, refer
     valid=stamps[...,0]!=0
     if np.any(valid!=(stamps[...,1]!=0)) or np.any(stamps[...,1]<stamps[...,0]):
         raise ValueError("Incomplete or reversed device timestamp pair")
+    streaming="InputStream" in names and valid[:,:,names.index("InputStream")].any()
     for stage in ("RoutedFC1","FC2"):
-        if not valid[:,:,names.index(stage)].all():raise ValueError(f"Missing {stage} on a core")
+        coverage=valid[:,:,names.index(stage)]
+        if streaming and stage=="RoutedFC1":coverage=coverage[:,24:] # eight communication pairs
+        if not coverage.all():raise ValueError(f"Missing {stage} on a compute core")
     wave=any(s in names and valid[:,:,names.index(s)].any() for s in WAVE_STAGES)
     direct="DirectDirectory" in names and valid[:,:,names.index("DirectDirectory")].any()
     skip=(set() if wave else WAVE_STAGES) | ({"PackReturn","ReturnDirectory"} if direct else {"DirectDirectory"})
@@ -62,6 +66,9 @@ def write_trace(folder, names, stamps, clocks, *, bs, load, cycles_per_us, refer
     selective=present("InputMetaRoCE")
     if not selective:skip.update(("InputMetaRoCE","WaitInputMetaRoCE","InputMetaUDMA","WaitInputMetaUDMA","InputGrant","InputPlan"))
     if not present("InputTailRoCE"):skip.update(("InputTailRoCE","WaitInputTailRoCE","InputTailUDMA","WaitInputTailUDMA","InputTailGrant"))
+    # Empty experts / empty early or late subsets need not publish a tile.
+    skip.update(("FirstEarlySeal","FirstLateSeal","FC1FirstTile"))
+    skip.add("GatherRows" if streaming else "InputStream")
     required=[i for i,s in enumerate(names) if s not in skip]
     if not valid[:,:,required].any(axis=1).all():raise ValueError("Missing device stage on a rank")
     events=[]; spans=[]

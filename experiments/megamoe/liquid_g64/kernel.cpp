@@ -420,7 +420,10 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
     Gateway gw{wire,GatewayLayout(c),c,v};
     InputGateway input{gw,tmp,l};
     if constexpr(Network){
-        if(!v)WriteGmBypassDCache((__gm__ uint32_t*)wire,ReadGmBypassDCache((__gm__ uint32_t*)wire)+1U);
+        if(!v){
+            unsigned next=ReadGmBypassDCache((__gm__ uint32_t*)wire)+1U;
+            WriteGmBypassDCache((__gm__ uint32_t*)wire,next?next:1U);
+        }
     }
     auto* published=(__gm__ int32_t*)(wire+(Network?gw.l.publish+c.bs*(H+4):l.ids));
     if(v<c.bs || v<3)trace.begin(Stage::Publish);
@@ -475,7 +478,8 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
     SyncAll<true>();trace.end(Stage::BuildRoutes);
     if constexpr(Network)if(c.inputMode){
         trace.begin(Stage::InputPlan);input.plan();trace.end(Stage::InputPlan);
-        for(unsigned wave=0;wave<(c.inputMode>=3?2U:1U);++wave){
+        if(c.inputMode==4)input.tiles<true>(0,epoch,trace);
+        else for(unsigned wave=0;wave<(c.inputMode>=3?2U:1U);++wave){
             if(v<16)input.payload(wave,epoch,trace);
             PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();SyncAll<true>();
         }
@@ -491,27 +495,45 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
         }
         trace.end(Stage::DirectDirectory);
     }
-    trace.begin(Stage::GatherRows);
     unsigned nr=ReadGmBypassDCache(starts+P);
-    for(unsigned r=v;r<nr;r+=workers){unsigned tok=ReadGmBypassDCache(pairs+2*r)/K;
-        if constexpr(Network){
-            if(c.inputMode){input.gather(r);continue;}
-            const unsigned p=tok/c.bs,t=tok%c.bs;
-            auto* pkt=wire+gw.l.inputs+gw.l.sourceSlot(p)*gw.l.inputStride;
-            copyBytes(tmp+l.a1+uint64_t(r)*H,pkt+t*H,H);
-            WriteGmBypassDCache((__gm__ uint32_t*)(tmp+l.s1)+r,ReadGmBypassDCache((__gm__ uint32_t*)(pkt+c.bs*H)+t));
-            continue;
-        }
-        auto* src=Chunks==1?(GM_ADDR)peers[tok/c.bs]+l.inputs+uint64_t(tok%c.bs)*(H+64)
-                            :wire+l.inputs+(uint64_t(tok/c.bs)*c.capacity+tok%c.bs)*(H+64);
-        copyBytes(tmp+l.a1+uint64_t(r)*H,src,H);
-        WriteGmBypassDCache((__gm__ uint32_t*)(tmp+l.s1)+r,ReadGmBypassDCache((__gm__ uint32_t*)(src+H)));}
-    trace.end(Stage::GatherRows);
+    if(!Network || c.inputMode!=4){
+        trace.begin(Stage::GatherRows);
+        for(unsigned r=v;r<nr;r+=workers){unsigned tok=ReadGmBypassDCache(pairs+2*r)/K;
+            if constexpr(Network){
+                if(c.inputMode){input.gather(r);continue;}
+                const unsigned p=tok/c.bs,t=tok%c.bs;
+                auto* pkt=wire+gw.l.inputs+gw.l.sourceSlot(p)*gw.l.inputStride;
+                copyBytes(tmp+l.a1+uint64_t(r)*H,pkt+t*H,H);
+                WriteGmBypassDCache((__gm__ uint32_t*)(tmp+l.s1)+r,ReadGmBypassDCache((__gm__ uint32_t*)(pkt+c.bs*H)+t));
+                continue;
+            }
+            auto* src=Chunks==1?(GM_ADDR)peers[tok/c.bs]+l.inputs+uint64_t(tok%c.bs)*(H+64)
+                                :wire+l.inputs+(uint64_t(tok/c.bs)*c.capacity+tok%c.bs)*(H+64);
+            copyBytes(tmp+l.a1+uint64_t(r)*H,src,H);
+            WriteGmBypassDCache((__gm__ uint32_t*)(tmp+l.s1)+r,ReadGmBypassDCache((__gm__ uint32_t*)(src+H)));}
+        trace.end(Stage::GatherRows);
+    }
 #endif
+    if(Network && c.inputMode==4){PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();}
     trace.begin(Stage::WaitDispatch);SyncAll<false>();trace.end(Stage::WaitDispatch);
-    trace.begin(Stage::RoutedFC1);
-    Project<H,2*I>((__gm__ int8_t*)(tmp+l.a1),w1,m1,starts,dots,P,c.cores,nullptr,c.weights&3U);
-    trace.end(Stage::RoutedFC1);
+    if(Network && c.inputMode==4){
+        if(GetBlockIdx()/GetTaskRation()<8){
+#ifdef __DAV_C310_VEC__
+            trace.begin(Stage::InputStream);input.stream(epoch,trace);trace.end(Stage::InputStream);
+#endif
+        }else{
+            epoch=ReadGmBypassDCache((__gm__ uint32_t*)peersAddr);
+            TileSeals seals{(__gm__ uint32_t*)(tmp+l.needs),(__gm__ uint32_t*)(tmp+l.ready),l.tileStride,epoch};
+            trace.begin(Stage::RoutedFC1);
+            Project<H,2*I,-1,true,Traced>((__gm__ int8_t*)(tmp+l.a1),w1,m1,starts,dots,P,c.cores-8,
+                                          nullptr,c.weights&3U,seals,&trace);
+            trace.end(Stage::RoutedFC1);
+        }
+    }else{
+        trace.begin(Stage::RoutedFC1);
+        Project<H,2*I>((__gm__ int8_t*)(tmp+l.a1),w1,m1,starts,dots,P,c.cores,nullptr,c.weights&3U);
+        trace.end(Stage::RoutedFC1);
+    }
     trace.begin(Stage::WaitFC1);SyncAll<false>();trace.end(Stage::WaitFC1);
 #ifdef __DAV_C310_VEC__
     trace.begin(Stage::SwiGLUQuant);

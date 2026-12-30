@@ -34,7 +34,8 @@ namespace G64 {
     X(DirectDirectory) \
     X(InputMetaRoCE) X(WaitInputMetaRoCE) X(InputMetaUDMA) X(WaitInputMetaUDMA) \
     X(InputPlan) X(InputGrant) X(InputTailGrant) \
-    X(InputTailRoCE) X(WaitInputTailRoCE) X(InputTailUDMA) X(WaitInputTailUDMA)
+    X(InputTailRoCE) X(WaitInputTailRoCE) X(InputTailUDMA) X(WaitInputTailUDMA) \
+    X(InputStream) X(FirstEarlySeal) X(FirstLateSeal) X(FC1FirstTile)
 #define G64_STAGE_ENUM(s) s,
 enum class Stage : unsigned { G64_STAGE_LIST(G64_STAGE_ENUM) Count };
 #undef G64_STAGE_ENUM

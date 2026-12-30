@@ -69,7 +69,7 @@ class Plan:
         self.lib.g64_starts_offset.restype=C.c_uint64
         off=self.lib.g64_starts_offset(self.shape(capacity))
         self.slot_starts=self.scratch[off:off+4*(E+2)].view(torch.int32)
-        modes=("dense","get","compact","priority")
+        modes=("dense","get","compact","priority","overlap")
         self.input_mode=modes.index(os.getenv("G64_INPUT_MODE","dense")) if self.world==64 else 0
         self.direct_return=os.getenv('G64_DIRECT_RETURN','0')=='1' and self.world==64
         self.gateway=self.mailbox=0

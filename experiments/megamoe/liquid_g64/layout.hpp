@@ -20,7 +20,8 @@ struct Shape { uint32_t world, rank, bs, capacity, cores, weights, directReturn,
 #endif
 G64_HD uint64_t align(uint64_t v) { return (v+511)/512*512; }
 struct Layout {
-    uint64_t ids, probs, inputs, returns, wire, bins, starts, rows, inverse, a1, s1, a2, s2, dots, staged, returnMap, inputMap, inputCount, scratch;
+    uint64_t ids, probs, inputs, returns, wire, bins, starts, rows, inverse, a1, s1, a2, s2, dots, staged, returnMap, inputMap, inputCount, needs, ready, scratch;
+    unsigned tileStride;
     G64_HD explicit Layout(Shape c) {
         uint64_t tokens=uint64_t(c.world)*c.capacity, hits=tokens*K;
         ids=align((c.world+2*c.cores)*64); probs=ids+align(c.capacity*K*4);
@@ -34,7 +35,9 @@ struct Layout {
         returnMap=staged+P*((tokens+31)/32)*32*sizeof(uint32_t);
         inputMap=align(returnMap+2*tokens*sizeof(uint32_t));
         inputCount=inputMap+align((c.world+4)*c.capacity*4);
-        scratch=inputCount+512;
+        tileStride=(tokens+255)/256; // worst case: every source token chooses this expert once
+        needs=inputCount+512;ready=needs+align(P*tileStride*4);
+        scratch=ready+align(P*tileStride*4);
     }
 };
 struct GatewayLayout {

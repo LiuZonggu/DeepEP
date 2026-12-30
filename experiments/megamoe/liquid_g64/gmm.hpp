@@ -3,6 +3,7 @@
 #pragma once
 #include <kernel_operator.h>
 #include <c_api/asc_simd.h>
+#include "stage_trace.hpp"
 namespace G64 {
 constexpr uint32_t tile = 256;
 constexpr uint32_t tileBytes = tile * tile;
@@ -191,9 +192,15 @@ __aicore__ inline void Consume(__gm__ int8_t* x, uint32_t k, uint32_t m, uint32_
 }
 #endif
 
-template<unsigned K, unsigned N,int Half=-1>
+struct TileSeals {
+    __gm__ uint32_t* needs;
+    __gm__ uint32_t* ready;
+    unsigned stride,epoch;
+};
+template<unsigned K, unsigned N,int Half=-1,bool Stream=false,bool Traced=false>
 __aicore__ inline void Project(__gm__ int8_t* x, GM_ADDR w, GM_ADDR meta, __gm__ uint32_t* starts,
-                               __gm__ int32_t* dots, uint32_t experts, uint32_t cores,__gm__ uint32_t* cut=nullptr,unsigned weightMode=0) {
+                               __gm__ int32_t* dots, uint32_t experts, uint32_t cores,__gm__ uint32_t* cut=nullptr,unsigned weightMode=0,
+                               TileSeals seals={},const StageTrace<Traced>* tr=nullptr) {
 #if defined(__DAV_C310_VEC__) || defined(__DAV_C310_CUBE__)
     using namespace AscendC;
 #ifdef __DAV_C310_CUBE__
@@ -206,31 +213,47 @@ __aicore__ inline void Project(__gm__ int8_t* x, GM_ADDR w, GM_ADDR meta, __gm__
 #else
     for (uint32_t b=0; b<2; ++b) { SetFlag<HardEvent::V_MTE2>(b); SetFlag<HardEvent::MTE3_V>(b); }
 #endif
-    uint32_t task=GetBlockIdx()/GetTaskRation(), sequence=0, begin=0;
+    uint32_t sequence=0;
+    bool firstTile=true;
     constexpr uint32_t columns=N/tile;
-    for (uint32_t e=0; e<experts; ++e) {
-        if constexpr(Half==0)begin=ReadGmBypassDCache(starts+e);
-        if constexpr(Half==1)begin=ReadGmBypassDCache(cut+e);
-        const uint32_t end=Half==0?ReadGmBypassDCache(cut+e):ReadGmBypassDCache(starts+e+1);
-        const uint32_t tasks=((end-begin+tile-1)/tile)*columns;
-        for (;task<tasks;task+=cores) {
-            const uint32_t row=begin+task/columns*tile, col=task%columns;
-            const uint32_t m=end-row<tile?end-row:tile;
-            for (uint32_t g=0;g<K/tile;++g,++sequence) {
+    for(unsigned pass=0;pass<(Stream?2U:1U);++pass){
+        uint32_t task=GetBlockIdx()/GetTaskRation()-(Stream?8U:0U),begin=0;
+        for (uint32_t e=0; e<experts; ++e) {
+            if constexpr(Half==0)begin=ReadGmBypassDCache(starts+e);
+            if constexpr(Half==1)begin=ReadGmBypassDCache(cut+e);
+            const uint32_t end=Half==0?ReadGmBypassDCache(cut+e):ReadGmBypassDCache(starts+e+1);
+            const uint32_t tasks=((end-begin+tile-1)/tile)*columns;
+            for (;task<tasks;task+=cores) {
+                const uint32_t row=begin+task/columns*tile, col=task%columns;
+                const uint32_t m=end-row<tile?end-row:tile;
+                if constexpr(Stream){
+                    const unsigned index=e*seals.stride+task/columns;
+                    if(bool(ReadGmBypassDCache(seals.needs+index)>>16)!=bool(pass))continue;
+#ifdef __DAV_C310_CUBE__
+                    const auto started=GetSystemCycle();
+                    while(ReadGmBypassDCache(seals.ready+index)!=seals.epoch)
+                        if(GetSystemCycle()-started>60000000000ULL)trap();
+                    DataSyncBarrier<MemDsbT::DDR>();
+                    if(firstTile)tr->begin(Stage::FC1FirstTile);
+#endif
+                }
+                for (uint32_t g=0;g<K/tile;++g,++sequence) {
 #ifdef __DAV_C310_VEC__
-                Produce(w,meta,((e*columns+col)*(K/64)+g*4+get_subblockid()*2),
-                        sequence,true,end-begin<=tile,weightMode);
+                    Produce(w,meta,((e*columns+col)*(K/64)+g*4+get_subblockid()*2),
+                            sequence,true,end-begin<=tile,weightMode);
 #else
-                Consume(x+uint64_t(row)*K+g*tile,K,m,sequence,g==0,g+1==K/tile);
+                    Consume(x+uint64_t(row)*K+g*tile,K,m,sequence,g==0,g+1==K/tile);
+#endif
+                }
+#ifdef __DAV_C310_CUBE__
+                asc_copy_l0c2gm(dots+uint64_t(row)*N+col*tile,reinterpret_cast<__cc__ int32_t*>(0),
+                    tile,m,N,(m+15)/16*16,asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                    asc_unit_flag_mode::ENABLE_UPDATE,QuantMode_t::NoQuant,asc_relu_pre_mode::NONE,false,true,false,false);
+                if constexpr(Stream)if(firstTile){tr->end(Stage::FC1FirstTile);firstTile=false;}
 #endif
             }
-#ifdef __DAV_C310_CUBE__
-            asc_copy_l0c2gm(dots+uint64_t(row)*N+col*tile,reinterpret_cast<__cc__ int32_t*>(0),
-                tile,m,N,(m+15)/16*16,asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
-                asc_unit_flag_mode::ENABLE_UPDATE,QuantMode_t::NoQuant,asc_relu_pre_mode::NONE,false,true,false,false);
-#endif
+            task-=tasks; begin=end;
         }
-        task-=tasks; begin=end;
     }
 #ifdef __DAV_C310_CUBE__
     SetFlag<HardEvent::FIX_S>(0); WaitFlag<HardEvent::FIX_S>(0);
