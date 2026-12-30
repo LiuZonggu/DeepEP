@@ -149,22 +149,34 @@ def rank_trace(rank,events,bs,links,hosts,direct=None,inputs=None,schedule=0):
             gets=0;flags=32 if a["transport"]=="UDMA" else 4
         if direct is not None and stage=="ReturnUDMA":
             slots=live;predicted=live*4160;requests=int(direct[rank,peer])
-        reuse=by_stage.get(("InputCredit" if stage=="InputMetaRoCE" else "ReturnCredit",peer)) if stage in ("InputMetaRoCE","ReturnRoCE") else None
+        input_credit=stage=="InputMetaRoCE" or (schedule&8 and stage=="DispatchRoCE" and inputs is None)
+        reuse=by_stage.get(("InputCredit" if input_credit else "ReturnCredit",peer)) if input_credit or stage=="ReturnRoCE" else None
+        if input_credit and stage=="DispatchRoCE" and reuse:flags+=4
         if stage=="ReturnRoCE" and reuse:flags+=4
         wait=by_stage.get(("Wait"+stage,peer))
         if wait is None and not (stage=="DispatchUDMA" and schedule&1):
             raise ValueError(f"Missing wait for {stage}, rank {rank}, peer {peer}")
         drain=by_stage.get(("InputNetDrain",peer)) if stage=="InputTailRoCE" else None
+        posted=bool(schedule&8 and (stage in ("DispatchRoCE","InputTailRoCE","InputMetaRoCE","InputMetaUDMA","ReturnUDMA","ReturnRoCE")
+                                       or (stage=="DispatchUDMA" and inputs is None)))
+        final=by_stage.get(("PutDrain"+a["transport"],peer)) if schedule&8 and stage in ("ReturnUDMA","ReturnRoCE") else None
+        if schedule&8 and stage in ("ReturnUDMA","ReturnRoCE") and final is None:
+            raise ValueError(f"Missing final {a['transport']} drain by issuing rank {rank}, peer {peer}")
+        if final and (final["args"]["engine"],final["args"]["group"])!=(a["engine"],a["group"]):
+            raise ValueError("Final drain changed physical queue owner")
+        if posted and final and e["ts"]+e["dur"]>final["ts"]+1.e-8:
+            raise ValueError("Out-of-order send retirement")
         transfers.append({"发送rank":rank,"对端rank":peer,"阶段":stage,"传输":a["transport"],"QP":a["qp"],
             "发起及quiet核组":a["group"],"AIV":a["engine"],"数据PUT数":requests,"数据GET数":gets,"数据请求B(设备)":size,
-            "对端缓冲复用交接us":reuse["dur"] if reuse else 0,"前半UDMA字节":early_bytes,"前半UDMA时间us":early_us,"前半UDMA提交至quiet_us":None if early and schedule&1 else early_us,
+            "对端缓冲复用交接us":reuse["dur"] if reuse else 0,"前半UDMA字节":early_bytes,"前半UDMA时间us":early_us,"前半UDMA提交至quiet_us":None if early and schedule&(1|8) else early_us,
             "提交标志B(协议)":flags,"数据请求B(推导)":predicted,
             "有效行(路由)":live,"发送行槽(协议)":slots,
-            "发送及quiet耗时us":dur+(drain["dur"] if drain else 0),"发送计时范围":
-            ("仅提交" if schedule&1 and stage=="DispatchRoCE" else "提交与分离回收" if drain or (early and schedule&1) else "提交和本地完成"),
+            "发送及quiet耗时us":None if posted else dur+(drain["dur"] if drain else 0),
+            "提交区间us":dur if posted else None,"该队列整轮最终回收us":final["dur"] if final else None,"发送计时范围":
+            ("仅提交；整轮回收另列" if posted else "仅提交" if schedule&1 and stage=="DispatchRoCE" else "提交与分离回收" if drain or (early and schedule&1) else "提交和本地完成"),
             "本机源预取GET字节":pre["args"]["data_bytes"] if pre else 0,"本机源预取推导B":inputs[get_stage,rank,peer] if pre else 0,"本机源预取提交us":pre["dur"] if pre else 0,
             "最终回收us":drain["dur"] if drain else 0,"等对端提交us":wait["dur"] if wait else 0,
-            "请求字节/提交及quiet GB/s":None if not dur or (schedule&1 and (stage in ("DispatchRoCE","InputTailRoCE") or early)) else size/(1000*dur)})
+            "请求字节/提交及quiet GB/s":None if posted or not dur or (schedule&1 and (stage in ("DispatchRoCE","InputTailRoCE") or early)) else size/(1000*dur)})
     # These intervals share this rank's time axis. Do not sum parallel core times.
     c,n=length(cube),length(net)
     overlap=max(0.,min(c,n,c+n-length(cube+net)))
@@ -179,7 +191,35 @@ def rank_trace(rank,events,bs,links,hosts,direct=None,inputs=None,schedule=0):
     netwait=[(e["ts"],e["ts"]+e["dur"]) for e in events if e["args"]["stage"] in ("WaitDispatchRoCE","WaitInputTailRoCE")]
     late_posts=[(e["ts"],e["ts"]+e["dur"]) for e in events if e["args"]["stage"]=="InputTailRoCE" and e["cat"]=="RoCE"]
     head_gets=[(e["ts"],e["ts"]+e["dur"]) for e in events if e["args"]["stage"] in ("DispatchUDMA","LocalHeadGet") and e["cat"]=="UDMA"]
-    return stages,transfers,{"本核组权重环交接并集us":length(pair_join),"后段RoCE提交与首段GET阶段交集us":overlap_us(late_posts,head_gets),
+    # Compare the same issuing lane's actual token writes with its explicit drain,
+    # rather than treating a posted descriptor or its outstanding lifetime as NIC busy time.
+    owner_tokens=0;owner_sample_us=[]
+    if schedule&8:
+        for lane in range(4):
+            if lane==rank//16:continue
+            peer=16*lane+rank%16
+            issue=by_stage.get(("InputCreditPost",peer));acq=by_stage.get(("InputCredit",peer))
+            if issue is None or acq is None:raise ValueError("Missing input credit issue or acquire")
+            packs=[x for x in events if x["args"]["stage"]=="PackAfterCredit" and
+                (x["args"]["group"],x["args"]["engine"])==(issue["args"]["group"],issue["args"]["engine"])]
+            if lane<bs and (len(packs)!=1 or not (issue["ts"]+issue["dur"]<=packs[0]["ts"]+1.e-8 and
+                                                 packs[0]["ts"]+packs[0]["dur"]<=acq["ts"]+1.e-8)):
+                raise ValueError("No same-owner packing between credit submit and peer acquire")
+        for ev in events:
+            a=ev["args"]
+            if a["stage"]!="FoldBF16":continue
+            lane=2*a["group"]+int(a["engine"]=="AIV1")
+            if lane>=4 or lane==rank//16:continue
+            peer=16*lane+rank%16
+            post=by_stage["ReturnRoCE",peer];end=by_stage["PutDrainRoCE",peer]
+            if a["tokens_done"] and not (post["ts"]+post["dur"]<=ev["ts"]+1.e-8 and
+                                         ev["ts"]+ev["dur"]<=end["ts"]+1.e-8):
+                raise ValueError("Send owner's Fold is outside post-to-drain interval")
+            owner_tokens+=a["tokens_done"]
+            owner_sample_us.extend(x["dur"] for x in events if x["args"]["stage"]=="FoldBF16" and
+                (x["args"]["engine"],x["args"]["group"])==(a["engine"],a["group"]))
+    return stages,transfers,{"三个RoCE发送核回收前完成Fold的token":owner_tokens if schedule&8 else None,
+        "三个RoCE发送核回收前Fold样本合计us":sum(owner_sample_us) if schedule&8 else None,"本核组权重环交接并集us":length(pair_join),"后段RoCE提交与首段GET阶段交集us":overlap_us(late_posts,head_gets),
         "本机源GET提交与跨机到达等待交集us":overlap_us(prefetch,netwait),"SwiGLU与已放行FC2样本交集us":overlap_us(act_samples,down_samples),
         "首个已就绪FC1块开始us":first_issue,
         "已就绪首块与通信交集us":overlap_us([(e["ts"],e["ts"]+e["dur"]) for e in first_tiles],net),
@@ -294,14 +334,15 @@ def node_info(library):
 def write_flow_ab(root):
     """Compare the same logical inputs and fail closed on missing evidence, not on a target miss."""
     profiles=("all","flow-net","flow-math","flow-full")
-    rows=[];baseline={}
+    rows=[];baseline={};fold_mode=None
     for mode,profile in enumerate(profiles):
         cases=json.loads((root/profile/"results.json").read_text())
         if not cases:raise ValueError(f"Empty flow profile {profile}")
         seen=set()
         for case in cases:
             key=(case["bs"],case["load"]);route=case["routing"]["route_sha256"]
-            if key in seen or case["schedule"]!=mode or case["input_mode"]!=4 or not case["direct_return"]:
+            if fold_mode is None:fold_mode=case["schedule"]&8
+            if key in seen or case["schedule"]!=(mode|fold_mode) or case["input_mode"]!=4 or not case["direct_return"]:
                 raise ValueError(f"Inconsistent flow profile {profile}: {key}")
             seen.add(key)
             if "mean_us" not in case:continue  # an accuracy-only suite has no timings to compare

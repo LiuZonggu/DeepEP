@@ -136,6 +136,30 @@ class Optimization(unittest.TestCase):
         self.assertEqual(totals["LocalHeadGet",1,2]+totals["LocalTailGet",1,2],0)
         self.assertEqual(totals["DispatchUDMA",1,0][2]+totals["InputTailUDMA",1,0][2],8192)
 
+    def test_send_owner_computes_before_final_retirement(self):
+        from optimization import rank_trace
+        ids=np.tile(np.arange(8,dtype=np.int32)+10,(64,4,1));links,hosts=traffic_counts(ids)
+        events=[]
+        def event(stage,peer,group,engine,t,dur,cat,**extra):
+            args=dict(stage=stage,rank=0,group=group,engine=engine,**extra)
+            if peer is not None:args.update(peer_rank=peer,transport="RoCE" if peer>=16 else "UDMA",qp=int(peer>=16))
+            e=dict(name=stage,ts=t,dur=dur,cat=cat,args=args);events.append(e);return e
+        for lane in (1,2,3):
+            peer=16*lane;g=lane//2;v="AIV1" if lane%2 else "AIV0"
+            event("InputCreditPost",peer,g,v,1,1,"RoCE")
+            event("PackAfterCredit",None,g,v,2,2,"准备")
+            event("InputCredit",peer,g,v,4,1,"等待对端")
+            event("ReturnRoCE",peer,g,v,12,1,"RoCE",data_bytes=link_load("ReturnRoCE",0,peer,4,links,hosts)[2])
+            event("FoldBF16",None,g,v,13,3,"计算",tokens_done=1)
+            event("WaitReturnRoCE",peer,g,v,16,1,"等待对端")
+            end=event("PutDrainRoCE",peer,g,v,18,2,"等待本地队列")
+        _,tr,stats=rank_trace(0,events,4,links,hosts,schedule=8)
+        self.assertTrue(all(row["发送及quiet耗时us"] is None and row["该队列整轮最终回收us"]==2 for row in tr))
+        self.assertEqual(stats["三个RoCE发送核回收前完成Fold的token"],3)
+        end["ts"]=14
+        with self.assertRaisesRegex(ValueError,"outside post-to-drain"):
+            rank_trace(0,events,4,links,hosts,schedule=8)
+
     def test_one_case_tables_and_independent_replays(self):
         bs=4
         with tempfile.TemporaryDirectory() as d:

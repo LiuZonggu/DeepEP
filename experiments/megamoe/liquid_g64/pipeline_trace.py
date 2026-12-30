@@ -12,7 +12,7 @@ INPUT_NET={"InputMetaRoCE":("输入元数据",False),"InputMetaUDMA":("输入元
            "InputTailRoCE":("后段输入",False),"InputTailUDMA":("后段输入",True)}
 WAVE_STAGES={"ReturnUDMAFirst","FC2Tail","WaitFC2Tail","CombineTail"}
 FLOW_SAMPLES={"ActHeadBlock","ActTailBlock","DownHeadBlock","DownTailBlock"}
-LABELS = {"ProjectionJoin":"本核组权重环交接","ActHeadBlock":"已就绪的 SwiGLU 分片（首例）",
+LABELS = {"SendFoldPlan":"发送后建立本核 Fold 目录读取集合","PackAfterCredit":"投递信用后的本卡激活打包","ProjectionJoin":"本核组权重环交接","ActHeadBlock":"已就绪的 SwiGLU 分片（首例）",
           "ActTailBlock":"后波 SwiGLU 分片（首例）","DownHeadBlock":"已放行 FC2 输出块（首例）",
           "DownTailBlock":"已放行后波 FC2 输出块（首例）","InputStream":"输入生产核","FirstEarlySeal":"首个完整早段 M 块","FirstLateSeal":"首个完整后段 M 块",
           "FC1FirstTile":"FC1 首个已就绪的输出块","InputPlan":"输入分桶和紧凑打包","InputGrant":"发布并等待首段读授权","InputTailGrant":"发布并等待后段读授权","DirectDirectory":"有效回包目录与地址","FC2Tail":"后半批 FC2","WaitFC2Tail":"等待两波任务交接","CombineTail":"后半批卡内加权 + INT8 量化","Publish":"Dispatch 输入打包", "ReadMetadata":"读取路由元数据",
@@ -41,6 +41,10 @@ def describe(stage, rank, lane, selective=False, schedule=0):
         if stage==gate and peer==rank and selective and stage in ("DispatchUDMA","InputTailUDMA","DispatchRoCE","InputTailRoCE") and schedule&1:
             op="复用本地缓冲"
         if selective and stage in ("DispatchUDMA","InputTailUDMA") and peer!=rank:op="按需 GET 及本地完成"
+        issued_only=bool(schedule&8 and stage==gate and
+            (stage in ("DispatchRoCE","ReturnUDMA","ReturnUDMAFirst","ReturnRoCE","InputTailRoCE","InputMetaRoCE","InputMetaUDMA") or
+             (stage=="DispatchUDMA" and not selective)))
+        if issued_only and peer!=rank:op="投递 payload/commit"
         if schedule&1 and stage in ("DispatchRoCE","InputTailRoCE","ReturnUDMAFirst") and peer!=rank:
             op="提交（完成确认延后）"
         args = {"peer_rank":peer,"transport":transport}
@@ -51,6 +55,12 @@ def describe(stage, rank, lane, selective=False, schedule=0):
         if not sub or not 0<=v<16 or v==rank%16:raise ValueError("Invalid local-source GET lane")
         return ("首段" if stage=="LocalHeadGet" else "后段")+" · 本机源 GET 提交","UDMA",{
             "peer_rank":16*(rank//16)+v,"qp":0,"transport":"UDMA"}
+    if stage in ("PutDrainUDMA","PutDrainRoCE","InputCreditPost"):
+        local=stage=="PutDrainUDMA";v=group*2+sub-1
+        peer=rank//16*16+v if local else v*16+rank%16
+        if not sub or not 0<=v<(16 if local else 4) or peer==rank:raise ValueError("Invalid send-owner lane")
+        if stage=="InputCreditPost":return "投递下一代输入信用","RoCE",{"peer_rank":peer,"qp":1,"transport":"RoCE"}
+        return "同一 owner 的最终队列回收","等待本地队列",{"peer_rank":peer,"qp":0 if local else 1,"transport":"UDMA" if local else "RoCE"}
     if stage=="InputNetDrain":
         host=group*2+sub-1
         if not sub or not 0<=host<4 or host==rank//16:raise ValueError("Invalid RoCE drain lane")
@@ -89,16 +99,26 @@ def write_trace(folder, names, stamps, clocks, *, bs, load, cycles_per_us, refer
     selective=present("InputMetaRoCE")
     if not selective:skip.update(("InputMetaRoCE","WaitInputMetaRoCE","InputMetaUDMA","WaitInputMetaUDMA","InputGrant","InputPlan"))
     if not present("InputTailRoCE"):skip.update(("InputTailRoCE","WaitInputTailRoCE","InputTailUDMA","WaitInputTailUDMA","InputTailGrant"))
-    if not selective:skip.add("InputCredit")
-    if not (direct or selective) or schedule&1:skip.add("ReturnCredit")
+    if not selective and not schedule&8:skip.add("InputCredit")
+    if not (direct or selective) or schedule&(1|8):skip.add("ReturnCredit")
     if schedule&1:skip.add("WaitDispatchUDMA")
     else:skip.update(("InputNetDrain","LocalHeadGet","LocalTailGet"))
+    if schedule&8:skip.add("InputNetDrain")
+    else:skip.update(("PutDrainUDMA","PutDrainRoCE","PackAfterCredit","InputCreditPost"))
+    if not schedule&8:skip.add("SendFoldPlan")
     skip.update(FLOW_SAMPLES) # optional samples on the first nonempty shard per lane/pass
     if schedule&2:skip.update(("WaitFC1","WaitActivation","SwiGLUQuant"))
     else:skip.add("ProjectionJoin")
     # Empty experts / empty early or late subsets need not publish a tile.
     skip.update(("FirstEarlySeal","FirstLateSeal","FC1FirstTile"))
     skip.add("GatherRows" if streaming else "InputStream")
+    if schedule&8 and not schedule&4:
+        # Only AIVs fold: rank-local token v, v+56, ... must all be accounted exactly once.
+        token_counts=stamps[:,:,names.index("FoldBF16"),2]>>16
+        for lane in range(84):
+            group,sub=divmod(lane,3);v=2*group+sub-1
+            expected=(bs+55-v)//56 if sub else 0
+            if np.any(token_counts[:,lane]!=expected):raise ValueError("Sending-lane Fold ownership disagrees with BS")
     required=[i for i,s in enumerate(names) if s not in skip]
     if not valid[:,:,required].any(axis=1).all():raise ValueError("Missing device stage on a rank")
     events=[]; spans=[]
@@ -119,6 +139,7 @@ def write_trace(folder, names, stamps, clocks, *, bs, load, cycles_per_us, refer
                 if stage in GATEWAYS or stage in INPUT_NET or stage in ("ReturnUDMAFirst","LocalHeadGet","LocalTailGet"):
                     if data_bytes<0 or (not (direct or selective) and data_bytes==0):raise ValueError(f"Missing gateway byte count: rank {rank}, lane {lane}, {stage}")
                     extra["data_bytes"]=data_bytes  # sum of actual transfer descriptors; excludes commit
+                if stage=="FoldBF16" and schedule&8:extra["tokens_done"]=data_bytes>>16
                 events.append(dict(ph="X",pid=pid,tid=tid,name=label,cat=category,
                     ts=(start+offset-reference)/cycles_per_us,dur=(end-start)/cycles_per_us,
                     args=dict(stage=stage,rank=rank,group=group,engine=kind,

@@ -134,7 +134,7 @@ def run(args):
         dist.all_gather_object(nodes,node_info(args.library) if rank%16==0 else None)
         if rank==0:
             manifest=dict(nodes=[n for n in nodes if n],bs=args.bs,loads=args.loads,ep=w,direct_return=plan.direct_return,input_mode=plan.input_mode,schedule=plan.schedule,
-                H=H,I=I,topk=8,cores=plan.cores,accuracy_only=args.accuracy_only,pmu_requested=args.pmu,
+                H=H,I=I,topk=8,cores=plan.cores,defer_send=bool(plan.schedule&8),accuracy_only=args.accuracy_only,pmu_requested=args.pmu,
                 ab=args.ab,settings={key:os.environ.get(key,"0") for key in
                     ("G64_WEIGHT_FRAME","G64_SPLIT_DECODE","G64_RETURN_OVERLAP")},
                 calls_per_replay=6,retained_calls=[4,5,6],routes=str(args.routes) if args.routes else "synthetic:20261229")

@@ -22,8 +22,9 @@ src="$d/kernel.cpp"
 if [[ ${2:-} == --combine-replay ]]; then src="$d/combine_replay.cpp"; fi
 if [[ ${2:-} == --fold-replay ]]; then src="$d/fold_replay.cpp"; fi
 extra=()
-if [[ ${2:-} == --intra-replay || ${2:-} == --tail-replay ]]; then
+if [[ ${2:-} == --intra-replay || ${2:-} == --tail-replay || ${2:-} == --send-replay ]]; then
     src="$d/intra_replay.cpp"
+    if [[ ${2:-} == --send-replay ]]; then src="$d/send_replay.cpp"; fi
     if [[ ${2:-} == --tail-replay ]]; then src="$d/tail_replay.cpp"; fi
     g++ -std=c++17 -O2 -fPIC -I"$a/include" -I"$sdk/include" -I"$sdk/src" -c "$d/intra_replay_host.cpp" -o "$o/intra_host.o"
     extra+=("$o/intra_host.o")

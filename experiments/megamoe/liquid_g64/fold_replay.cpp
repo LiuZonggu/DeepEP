@@ -5,7 +5,7 @@ __mix__(0,1) __global__ __aicore__ void fold_replay(GM_ADDR wire,GM_ADDR ids,GM_
 #ifdef __DAV_C310_VEC__
     InitSocState();GatewayLayout g(c);
     if constexpr(Planned)Simt::VF_CALL<foldPlan<true>>(Simt::Dim3{T},wire,g.packedStride,g.header,
-        (__gm__ int32_t*)ids,(__gm__ bfloat16_t*)y,c,GetBlockIdx());
+        (__gm__ int32_t*)ids,(__gm__ bfloat16_t*)y,c,GetBlockIdx(),15U);
     else Simt::VF_CALL<fold<true>>(Simt::Dim3{T},wire,g.packedStride,g.header,
         (__gm__ int32_t*)ids,(__gm__ bfloat16_t*)y,c,GetBlockIdx());
 #endif

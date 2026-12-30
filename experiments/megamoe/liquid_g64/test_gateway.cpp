@@ -38,6 +38,24 @@ int main(){
         assert(flow.send==full.send && flow.hostReturns==full.hostReturns && flow.returns==full.returns);
         assert(flow.packedStride==full.packedStride && flow.bytes==full.bytes);
         assert(flow.header==align((bs+1)*4) && flow.header+bs*K*(H+64)<=flow.packedStride);
+        for(unsigned cap:{bs,512U})for(unsigned input:{0U,1U,2U,4U})for(unsigned direct:{0U,1U}){
+            Shape x{64,0,bs,cap,28,0,direct,input,DeferredPut|(input==4?FlowNet:0U)};
+            GatewayLayout live(x);x.bs=cap;GatewayLayout allocation(x);
+            assert(live.bytes<=allocation.bytes);
+            assert(live.publish==allocation.publish && live.hostInputs==allocation.hostInputs);
+            assert(live.inputs==allocation.inputs && live.send==allocation.send);
+            assert(live.hostReturns==allocation.hostReturns && live.returns==allocation.returns && live.tx==allocation.tx);
+            assert(live.hostInputs+4*live.inputStride<=live.inputs && live.inputs+64*live.inputStride<=live.send);
+            assert(live.send+64*live.returnStride<=live.hostReturns && live.hostReturns+64*live.returnStride<=live.returns);
+            if(!direct){
+                assert(live.packedSend>=live.tx+(input>=2?uint64_t(4)*bs*H:0));
+                assert(live.packedSend+4*live.packedStride<=live.bytes);
+                for(unsigned h=0;h<4;++h)assert(live.transfer(3,0,h,0,bs,bs*K).src==live.packedSend+h*live.packedStride);
+            }else{
+                assert(live.finalPacket(1,0)+live.packedStride<=live.returns);
+                assert(live.finalPacket(0,0)+live.packedStride<=live.tx);
+            }
+        }
         GatewayLayout l({64,0,bs,512,28});
         Memory memory;
         auto mark=[&](unsigned r,uint64_t at,unsigned size,unsigned tag){

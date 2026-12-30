@@ -271,7 +271,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void fold(GM_ADDR wire,unsigned st
 // Resolve the ordered return rows once per token. The plan lives in this AIV's UB.
 template<bool Network>
 __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void foldPlan(GM_ADDR wire,unsigned stride,unsigned header,__gm__ int32_t* ids,
-    __gm__ bfloat16_t* y,Shape c,unsigned v){
+    __gm__ bfloat16_t* y,Shape c,unsigned v,unsigned hosts){
     const unsigned t=Simt::GetThreadIdx<0>();
     __ubuf__ unsigned offsets[K], count[1];
     __ubuf__ float scales[K];
@@ -280,6 +280,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void foldPlan(GM_ADDR wire,unsigne
             unsigned n=0;
             if constexpr(Network){
                 for(unsigned h=0;h<4;++h){
+                    if(!(hosts&(1U<<h)))continue;
                     const unsigned entry=asc_ldcg((__gm__ uint32_t*)(wire+h*stride)+tok);
                     unsigned off=h*stride+header+(entry>>16)*(H+64);
                     // The gateway has already packed these ranks in increasing order.
@@ -433,7 +434,7 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
         auto* pkt=wire+gw.l.publish;
         if(v==1)copyBytes(pkt+c.bs*(H+4)+bytes,probs,bytes);
         if(v==2)copyBytes(pkt+c.bs*H,xs,c.bs*4);
-        for(unsigned t=v;t<c.bs;t+=workers)copyBytes(pkt+t*H,x+t*H,H);
+        if(!(c.schedule&DeferredPut))for(unsigned t=v;t<c.bs;t+=workers)copyBytes(pkt+t*H,x+t*H,H);
     }else{
         if(v==1)copyBytes(wire+l.probs,probs,bytes);
         if constexpr(Chunks==1){
@@ -456,10 +457,18 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
     }
     if(v<c.bs || v<3)trace.end(Stage::Publish);
     if constexpr(Network){
-        if(c.schedule&FlowNet){PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();}
+        if(c.schedule&(FlowNet|DeferredPut)){PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();}
         SyncAll<true>();epoch=ReadGmBypassDCache((__gm__ uint32_t*)wire);
+        if(c.schedule&DeferredPut){
+            input.postInputCredit(trace);
+            if(v<c.bs){
+                trace.begin(Stage::PackAfterCredit);
+                for(unsigned t=v;t<c.bs;t+=workers)copyBytes(wire+gw.l.publish+t*H,x+t*H,H);
+                trace.end(Stage::PackAfterCredit);
+            }
+        }
+        if(c.inputMode || (c.schedule&DeferredPut))input.credit(false,epoch,trace);
         if(c.inputMode){
-            input.credit(false,epoch,trace);
             input.metadata(epoch,trace);
         }
         else{gw.exchange(0,epoch,trace);gw.exchange(1,epoch,trace);}
@@ -550,7 +559,7 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
             if(v<4){
                 trace.begin(Stage::ReturnDirectory);
                 const unsigned source=v*16+c.rank%16;
-                auto* dir=(__gm__ uint32_t*)(wire+gw.l.send+v*gw.l.packedStride);
+                auto* dir=(__gm__ uint32_t*)(wire+gw.l.packedSend+v*gw.l.packedStride);
                 Simt::VF_CALL<returnDirectory>(Simt::Dim3{T},(__gm__ int32_t*)tmp+source*c.bs*K,dir,c.bs,c.rank/16,(__gm__ uint32_t*)nullptr,0U,0U,0U,false);
                 trace.end(Stage::ReturnDirectory);
             }
@@ -558,7 +567,7 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
             trace.begin(Stage::PackReturn);
             for(unsigned j=v;j<4*c.bs;j+=workers){
                 const unsigned h=j/c.bs,t=j%c.bs;
-                auto* pkt=wire+gw.l.send+h*gw.l.packedStride;
+                auto* pkt=wire+gw.l.packedSend+h*gw.l.packedStride;
                 unsigned entry=ReadGmBypassDCache((__gm__ uint32_t*)pkt+t);
                 unsigned row=entry>>16,mask=entry&65535;
                 for(unsigned lane=0;mask;++lane,mask>>=1)if(mask&1)
@@ -567,18 +576,32 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
             }
             trace.end(Stage::PackReturn);
         }
+        if((c.schedule&DeferredPut) && !c.directReturn){
+            PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();SyncAll<true>();
+        }
         // InputCredit already established that this same peer retired the previous
         // invocation's Fold. The receive window is reserved through the current Return.
-        if((c.directReturn || c.inputMode) && !(c.schedule&FlowNet))input.credit(true,epoch,trace);
+        if((c.directReturn || c.inputMode) && !(c.schedule&(FlowNet|DeferredPut)))input.credit(true,epoch,trace);
         gw.exchange(3,epoch,trace);
     }else rankBarrier(peers,c,v);
+    auto* localIds=(__gm__ int32_t*)tmp+c.rank*c.bs*K;
+    unsigned hosts=15;
+    if constexpr(Network)if(c.schedule&DeferredPut)hosts=gw.foldHosts(localIds,epoch,trace);
     trace.begin(Stage::FoldBF16);
     auto* returns=wire+(Network?gw.l.returns:l.returns);
     const unsigned stride=Network?gw.l.packedStride:c.capacity*(H+64);
-    auto* localIds=(__gm__ int32_t*)tmp+c.rank*c.bs*K;
-    if constexpr(Chunks>1)Simt::VF_CALL<foldPlan<Network>>(Simt::Dim3{T},returns,stride,gw.l.header,localIds,(__gm__ bfloat16_t*)y,c,v);
-    else Simt::VF_CALL<fold<Network>>(Simt::Dim3{T},returns,stride,gw.l.header,localIds,(__gm__ bfloat16_t*)y,c,v);
+    if constexpr(Chunks==1){
+        // The old small-BS Fold distributes columns over all rows. The deferred reader
+        // uses the row-strided Fold so its read set exactly matches its acquired hosts.
+        if(Network && (c.schedule&DeferredPut))
+            Simt::VF_CALL<foldPlan<Network>>(Simt::Dim3{T},returns,stride,gw.l.header,localIds,(__gm__ bfloat16_t*)y,c,v,hosts);
+        else Simt::VF_CALL<fold<Network>>(Simt::Dim3{T},returns,stride,gw.l.header,localIds,(__gm__ bfloat16_t*)y,c,v);
+    }else Simt::VF_CALL<foldPlan<Network>>(Simt::Dim3{T},returns,stride,gw.l.header,localIds,(__gm__ bfloat16_t*)y,c,v,hosts);
     trace.end(Stage::FoldBF16);
+    if constexpr(Network)if(c.schedule&DeferredPut){
+        trace.bytes(Stage::FoldBF16,((c.bs+workers-1-v)/workers)<<16);
+        gw.acquireReturn(epoch,trace);input.finishReads(epoch,trace);gw.finishPuts(trace);SyncAll<true>();
+    }
 #endif
 #endif
 }

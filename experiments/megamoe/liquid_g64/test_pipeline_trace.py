@@ -46,6 +46,16 @@ class PipelineTrace(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"timestamp pair"):
                 write_trace(folder,names,stamps,clocks,bs=4,load="balanced",cycles_per_us=1000,reference=ref,release_skew=0)
 
+    def test_deferred_puts_and_final_retirement_have_distinct_events(self):
+        for st in ("DispatchRoCE","InputMetaUDMA","ReturnUDMA","ReturnRoCE"):
+            label,_,a=describe(st,0,2,False,8)
+            self.assertIn("投递",label);self.assertIn("peer_rank",a)
+        for st,peer,qp in (("PutDrainUDMA",1,0),("PutDrainRoCE",16,1),("InputCreditPost",16,1)):
+            _,_,args=describe(st,0,2,schedule=8)
+            self.assertEqual((args["peer_rank"],args["qp"]),(peer,qp))
+        self.assertIn("GET",describe("DispatchUDMA",0,2,True,8)[0])
+        with self.assertRaisesRegex(ValueError,"owner"):describe("PutDrainUDMA",0,1,schedule=8)
+
     def test_self_copy_is_not_network_activity(self):
         self.assertEqual(describe("ReturnRoCE",17,2)[1],"本卡复制")
         self.assertEqual(describe("ReturnUDMA",17,1)[2]["peer_rank"],16)

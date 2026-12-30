@@ -74,6 +74,7 @@ class Plan:
         self.direct_return=os.getenv('G64_DIRECT_RETURN','0')=='1' and self.world==64
         schedules={"base":0,"net":1,"math":2,"full":3}
         self.schedule=schedules[os.getenv("G64_PIPELINE","base")]
+        if self.world==64 and os.getenv("G64_DEFER_SEND","1")=="1":self.schedule|=8
         if self.world==16:self.schedule&=2
         if self.schedule&1 and self.input_mode!=4:raise ValueError("Network pipelining requires G64_INPUT_MODE=overlap")
         self.gateway=self.mailbox=0
@@ -99,7 +100,9 @@ class Plan:
             if rc:raise RuntimeError(f"SHMEM unique ID: {rc}")
             base,mailbox=C.c_uint64(),C.c_uint64()
             self.lib.g64_gateway_create.argtypes=[Shape,C.c_void_p,C.POINTER(C.c_uint64),C.POINTER(C.c_uint64)]
-            rc=self.lib.g64_gateway_create(self.shape(capacity),uid,C.byref(base),C.byref(mailbox))
+            allocation=self.shape(capacity)
+            allocation.schedule=self.schedule;allocation.input_mode=self.input_mode;allocation.direct_return=self.direct_return
+            rc=self.lib.g64_gateway_create(allocation,uid,C.byref(base),C.byref(mailbox))
             errors=[None]*self.world;dist.all_gather_object(errors,rc)
             if any(errors):raise RuntimeError(f"4x16 SHMEM gateway setup failed by rank: {errors}")
             self.gateway,self.mailbox=base.value,mailbox.value

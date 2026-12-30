@@ -13,7 +13,7 @@ struct Gateway {
     Shape c;
     unsigned v;
     __aicore__ uint64_t returnThird() const {
-        return c.directReturn?l.finalPacket(v,c.rank/16):l.send+v*l.packedStride;
+        return c.directReturn?l.finalPacket(v,c.rank/16):l.packedSend+v*l.packedStride;
     }
     __aicore__ unsigned putLive(__gm__ uint32_t* map,unsigned peer,unsigned h) const {
         if(peer==c.rank)return 0; // Combine wrote directly into this gateway's outgoing packet.
@@ -31,6 +31,56 @@ struct Gateway {
         }
         return bytes;
     }
+    // HNS_1825 orders the trailing epoch WQE after the payload on this very QP.
+    // UDMA uses an SO marker after the RO writes. A return from post is not a CQE.
+    __aicore__ void postEpoch(bool local,GM_ADDR dst,unsigned peer) const {
+        if(local)aclshmemx_udma_qp_put_nbi<uint8_t,PIPE_S,ACLSHMEMX_UDMA_OP_CONFIG_SO>(dst,base,nullptr,32,peer,0);
+        else aclshmemx_roce_qp_put_nbi<uint8_t>(dst,base,reinterpret_cast<__ubuf__ uint8_t*>(1024),4,peer,1,7);
+    }
+    __aicore__ void drainQueue(bool local,unsigned peer) const {
+        if(local)aclshmemx_udma_qp_quiet(peer,0);
+        else aclshmemx_roce_qp_quiet<uint8_t>(peer,1,reinterpret_cast<__ubuf__ uint8_t*>(1024),7);
+    }
+    __aicore__ void acquireEpoch(GM_ADDR addr,unsigned epoch) const {
+        const auto t=AscendC::GetSystemCycle();
+        while(AscendC::ReadGmBypassDCache((__gm__ uint32_t*)addr)!=epoch)
+            if(AscendC::GetSystemCycle()-t>60000000000ULL)trap();
+        AscendC::DataSyncBarrier<MemDsbT::DDR>();
+    }
+    template<bool Traced>
+    __aicore__ void acquireReturn(unsigned epoch,const StageTrace<Traced>& tr) const {
+        if(v>=4 || v==c.rank/16)return;
+        tr.begin(Stage::WaitReturnRoCE);acquireEpoch(base+l.returnCommit(v),epoch);tr.end(Stage::WaitReturnRoCE);
+    }
+    // Build the actual directory-read set on the issuing AIV after the PUT.
+    // No network buffer is read until every required inbound epoch is visible.
+    template<bool Traced>
+    __aicore__ unsigned foldHosts(__gm__ int32_t* ids,unsigned epoch,const StageTrace<Traced>& tr) const {
+        unsigned hosts=0;
+        tr.begin(Stage::SendFoldPlan);
+        for(unsigned t=v;t<c.bs;t+=2*c.cores){
+            for(unsigned k=0;k<K;++k){
+                unsigned id=unsigned(AscendC::ReadGmBypassDCache(ids+t*K+k));
+                if(id<c.world*P)hosts|=1U<<(id/(16*P));
+            }
+        }
+        tr.end(Stage::SendFoldPlan);
+        for(unsigned left=hosts;left;left&=left-1){
+            unsigned h=__builtin_ctz(left);
+            acquireEpoch(base+l.returnCommit(h),epoch);
+        }
+        return hosts;
+    }
+    template<bool Traced>
+    __aicore__ void finishPuts(const StageTrace<Traced>& tr) const {
+        // Every non-self QP posted at least its protocol commit, including empty payloads.
+        if(v<16 && v!=c.rank%16){
+            tr.begin(Stage::PutDrainUDMA);drainQueue(true,l.peer(2,c.rank,v));tr.end(Stage::PutDrainUDMA);
+        }
+        if(v<4 && v!=c.rank/16){
+            tr.begin(Stage::PutDrainRoCE);drainQueue(false,l.peer(3,c.rank,v));tr.end(Stage::PutDrainRoCE);
+        }
+    }
     template<bool Traced>
     __aicore__ void earlyReturn(const StageTrace<Traced>& trace,__gm__ uint32_t* map) const {
         const unsigned peer=l.peer(2,c.rank,v);
@@ -45,15 +95,16 @@ struct Gateway {
         }
         // Both halves use this same SQ, disjoint immutable source records, and a
         // final ordered commit+quiet. The first half needs no local completion yet.
-        if(peer!=c.rank && !(c.schedule&FlowNet))aclshmemx_udma_qp_quiet(peer,0);
+        if(peer!=c.rank && !(c.schedule&(FlowNet|DeferredPut)))aclshmemx_udma_qp_quiet(peer,0);
         trace.end(Stage::ReturnUDMAFirst);trace.bytes(Stage::ReturnUDMAFirst,bytes);
     }
     template<bool Traced>
     __aicore__ void exchange(unsigned phase,unsigned epoch,const StageTrace<Traced>& trace,unsigned first=0,__gm__ uint32_t* map=nullptr) const {
         using namespace AscendC;
-        if(!(phase==3 && c.directReturn && (c.schedule&FlowNet))){
+        const bool splitReturn=phase==3 && (c.schedule&DeferredPut);
+        if(!splitReturn && !(phase==3 && c.directReturn && (c.schedule&FlowNet))){
             PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();SyncAll<true>();
-        }else DataSyncBarrier<MemDsbT::DDR>(); // phase 2 already joined all final-packet writers
+        }else DataSyncBarrier<MemDsbT::DDR>(); // the caller has already joined the packet writers
         const bool local=l.local(phase);
         const unsigned me=local?c.rank%16:c.rank/16;
         if(v<(local?16:4)){
@@ -76,25 +127,30 @@ struct Gateway {
                 else aclshmemx_roce_qp_put_nbi<uint8_t>(base+part.dst,base+part.src,ub,part.len,peer,1,7);
             }
             if(v!=me){
-                auto* sig=base+l.flags+(phase*16+me)*512;
-                if(local){
-                    aclshmemx_udma_qp_put_nbi<uint8_t,PIPE_S,ACLSHMEMX_UDMA_OP_CONFIG_SO>(
-                        sig,base,nullptr,32,peer,0);
-                    aclshmemx_udma_qp_quiet(peer,0);
-                }else{
-                    aclshmemx_roce_qp_put_nbi<uint8_t>(sig,base,ub,4,peer,1,7);
-                    aclshmemx_roce_qp_quiet<uint8_t>(peer,1,ub,7);
+                auto* sig=base+(phase==3?l.returnCommit(me):l.flags+(phase*16+me)*512);
+                postEpoch(local,sig,peer);
+                const bool deferred=c.schedule&DeferredPut;
+                if(!deferred)drainQueue(local,peer);
+                trace.end(transfer);
+                // Token-dependent Fold can run on this submitting AIV before it
+                // acquires unrelated peers and retires its own work requests.
+                if(!splitReturn){
+                    trace.begin(wait);
+                    acquireEpoch(base+(phase==3?l.returnCommit(v):l.flags+(phase*16+v)*512),epoch);
+                    trace.end(wait);
+                }
+            }else{
+                if(splitReturn){
+                    // Direct returns already occupy their final addresses; dense returns
+                    // arrive by local copy. Publish the self epoch only after either is visible.
+                    PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();
+                    WriteGmBypassDCache((__gm__ uint32_t*)(base+l.returnCommit(v)),epoch);
                 }
                 trace.end(transfer);
-                trace.begin(wait);
-                auto* flag=(__gm__ uint32_t*)(base+l.flags+(phase*16+v)*512);
-                const uint64_t start=GetSystemCycle();
-                while(ReadGmBypassDCache(flag)!=epoch){if(GetSystemCycle()-start>60000000000ULL)trap();}
-                trace.end(wait);
-            }else trace.end(transfer);
+            }
             trace.bytes(transfer,dataBytes);
         }
-        SyncAll<true>();
+        if(!splitReturn)SyncAll<true>(); // consumers join the QP owners after Fold
     }
 };
 }

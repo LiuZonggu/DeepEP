@@ -70,17 +70,25 @@ struct InputGateway : Gateway {
         WriteGmBypassDCache((__gm__ uint32_t*)ctl(tag,lane),epoch);
     }
     __aicore__ void flag(bool local,unsigned tag,unsigned me,unsigned peer,bool drain=true) const {
-        GM_ADDR to=ctl(tag,me);
-        if(local){
-            aclshmemx_udma_qp_put_nbi<uint8_t,PIPE_S,ACLSHMEMX_UDMA_OP_CONFIG_SO>(to,base,nullptr,32,peer,0);
-            if(drain)aclshmemx_udma_qp_quiet(peer,0);
-        }else{
-            auto* ub=reinterpret_cast<__ubuf__ uint8_t*>(1024);
-            aclshmemx_roce_qp_put_nbi<uint8_t>(to,base,ub,4,peer,1,7);
-            if(drain)aclshmemx_roce_qp_quiet<uint8_t>(peer,1,ub,7);
+        postEpoch(local,ctl(tag,me),peer);
+        if(drain && !(c.schedule&DeferredPut))drainQueue(local,peer);
+    }
+    template<bool Traced>
+    __aicore__ void postInputCredit(const StageTrace<Traced>& tr) const {
+        if(v<4 && v!=c.rank/16){
+            tr.begin(Stage::InputCreditPost);flag(false,InputCredit,c.rank/16,l.peer(0,c.rank,v),false);tr.end(Stage::InputCreditPost);
         }
     }
-    // In replay the previous consumer may still be reading these same symmetric addresses.
+    template<bool Traced>
+    __aicore__ void finishReads(unsigned epoch,const StageTrace<Traced>& tr) const {
+        if(!c.inputMode || v>=16 || v==c.rank%16)return;
+        // Ordinary waves acquire the ACK at their existing per-wave boundary.
+        // FlowNet's final ACK covers both disjoint, immutable source segments.
+        if(c.schedule&FlowNet){
+            tr.begin(Stage::WaitInputTailUDMA);wait(Ack1,v,epoch);tr.end(Stage::WaitInputTailUDMA);
+        }
+    }
+    // A received credit certifies entry after the peer retired its previous readers.
     // Do not touch incoming storage until that receiver has explicitly entered this generation.
     template<bool Traced>
     __aicore__ void credit(bool returns,unsigned epoch,const StageTrace<Traced>& tr) const {
@@ -90,7 +98,8 @@ struct InputGateway : Gateway {
         Stage s=returns?Stage::ReturnCredit:Stage::InputCredit;
         tr.begin(s);
         unsigned tag=returns?ReturnCredit:InputCredit;
-        flag(false,tag,me,peer);wait(tag,v,epoch);
+        if(!(c.schedule&DeferredPut))flag(false,tag,me,peer);
+        wait(tag,v,epoch);
         tr.end(s);
     }
     __aicore__ uint64_t input(unsigned source) const {
@@ -267,7 +276,7 @@ struct InputGateway : Gateway {
             payload(wave,epoch,tr);mark(Got0+wave,v,epoch);
             tiles<false>(wave,epoch,tr);
         }
-        if(c.schedule&FlowNet){
+        if((c.schedule&FlowNet) && !(c.schedule&DeferredPut)){
             unsigned peer=l.peer(1,c.rank,v);
             if(peer!=c.rank){
                 tr.begin(Stage::WaitInputTailUDMA);

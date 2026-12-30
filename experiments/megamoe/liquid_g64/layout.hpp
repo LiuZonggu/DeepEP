@@ -12,7 +12,7 @@ inline int physicalId(int logical,unsigned source,unsigned world){
     if(unsigned(logical)==(source^1U)*E)return source*P+E;
     return (unsigned(logical)/E)*P+unsigned(logical)%E;
 }
-enum Schedule : unsigned { FlowNet=1U, FlowMath=2U };
+enum Schedule : unsigned { FlowNet=1U, FlowMath=2U, DeferredPut=8U };
 struct Shape { uint32_t world, rank, bs, capacity, cores, weights, directReturn, inputMode, schedule; };
 #ifdef __NPU_DEVICE__
 #define G64_HD __aicore__ inline
@@ -47,6 +47,8 @@ struct Layout {
     }
 };
 struct GatewayLayout {
+    static constexpr unsigned flagStride=512;
+    G64_HD uint64_t returnCommit(unsigned h) const {return flags+(3*16+h)*flagStride;}
     struct Transfer { uint64_t src,dst; unsigned len; };
     G64_HD static bool local(unsigned phase){return phase==1||phase==2;}
     G64_HD static unsigned sourceSlot(unsigned r){return r%16*4+r/16;}
@@ -56,12 +58,12 @@ struct GatewayLayout {
         if(phase==0)return {publish,hostInputs+me*inputStride,packet(bs)};
         if(phase==1)return {hostInputs,inputs+me*4*inputStride,4*inputStride};
         if(phase==2)return {send+(v*4+h)*returnStride,hostReturns+(h*16+me)*returnStride,bs*(H+64)};
-        return {send+v*packedStride,returns+me*packedStride,header+live*(H+64)};
+        return {packedSend+v*packedStride,returns+me*packedStride,header+live*(H+64)};
     }
     G64_HD uint64_t finalPacket(unsigned h,unsigned host) const {
         return (h==host?returns:hostReturns)+h*packedStride;
     }
-    uint64_t flags,control,publish,hostInputs,inputs,send,hostReturns,returns,tx,bytes;
+    uint64_t flags,control,publish,hostInputs,inputs,send,hostReturns,returns,tx,packedSend,bytes;
     uint32_t inputStride,returnStride,header,packedStride;
     G64_HD static uint32_t packet(uint32_t bs){return bs*(H+4+2*K*4);}
     G64_HD explicit GatewayLayout(Shape c){
@@ -70,10 +72,22 @@ struct GatewayLayout {
         const uint32_t cap=c.schedule&FlowNet?c.capacity:c.bs;
         inputStride=align(packet(cap));returnStride=align(cap*(H+64));
         header=align((c.bs+1)*4);packedStride=align(align((cap+1)*4)+K*cap*(H+64));
-        flags=512;control=flags+4*16*512;publish=control+14*16*512;hostInputs=publish+inputStride;
-        inputs=hostInputs+4*inputStride;send=inputs+64*inputStride;
-        hostReturns=send+64*returnStride;returns=hostReturns+64*returnStride;
-        tx=returns+4*packedStride;bytes=tx+4*uint64_t(cap)*H;
+        // Keep peer-written areas disjoint across generations even when the active strides change.
+        const bool deferred=c.schedule&DeferredPut;
+        const uint64_t inArea=deferred?align(packet(c.capacity)):inputStride;
+        const uint64_t retArea=deferred?align(c.capacity*(H+64)):returnStride;
+        flags=512;control=flags+4*16*512;publish=control+14*16*512;hostInputs=publish+inArea;
+        inputs=hostInputs+4*inArea;send=inputs+64*inArea;
+        hostReturns=send+64*retArea;returns=hostReturns+64*retArea;
+        tx=returns+4*(deferred?align(align((c.capacity+1)*4)+K*c.capacity*(H+64)):packedStride);
+        bytes=tx+4*uint64_t(cap)*H;
+        // Fixed UDMA return sources in send must survive until their owner's final drain.
+        // Dense dispatch never writes tx; compact dispatch still owns its tx source too.
+        packedSend=send;
+        if(deferred && !c.directReturn){
+            packedSend=c.inputMode>=2?bytes:tx;
+            bytes=packedSend+4*packedStride;
+        }
     }
 };
 #undef G64_HD
