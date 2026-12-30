@@ -89,15 +89,17 @@ def input_counts(ids,mode,schedule=0):
                 for lane in range(16):
                     peer=16*host+lane
                     if peer==r:continue
-                    rows=runs=0
+                    rows=runs=pre_rows=0
                     for source in range(lane,64,16):
                         tokens=np.flatnonzero(selected[source])
                         rows+=len(tokens)
+                        if source//16==host:pre_rows=len(tokens)
                         if len(tokens):
                             # The local scatter writes original token positions. Consecutive
                             # selected tokens in the same phase also lie consecutively in compact source.
                             runs+=1+int(np.count_nonzero(np.diff(tokens)!=1))
-                    out[local,r,peer]=(rows,rows,rows*4096,0,runs,32 if schedule&1 and not wave else 64) # grant + read-done
+                    out[local,r,peer]=(rows,rows,rows*4096,0,runs,32 if schedule&1 and not wave else 64)
+                    if schedule&1:out["LocalTailGet" if wave else "LocalHeadGet",r,peer]=pre_rows*4096
                     out["InputMetaUDMA",r,peer]=(4*bs,4*bs,4*bs*68,4,0,32)
     return out
 
@@ -136,6 +138,10 @@ def rank_trace(rank,events,bs,links,hosts,direct=None,inputs=None,schedule=0):
         early_bytes=early["args"]["data_bytes"] if early else 0
         early_us=early["dur"] if early else 0
         size+=early_bytes;dur+=early_us
+        get_stage={"DispatchUDMA":"LocalHeadGet","InputTailUDMA":"LocalTailGet"}.get(stage)
+        pre=by_stage.get((get_stage,peer))
+        if schedule&1 and get_stage and pre is None:raise ValueError(f"Missing {get_stage} for {rank}->{peer}")
+        if pre:size+=pre["args"]["data_bytes"];dur+=pre["dur"]
         if inputs is not None and (stage,rank,peer) in inputs:
             live,slots,predicted,requests,gets,flags=inputs[stage,rank,peer]
         else:
@@ -156,6 +162,7 @@ def rank_trace(rank,events,bs,links,hosts,direct=None,inputs=None,schedule=0):
             "有效行(路由)":live,"发送行槽(协议)":slots,
             "发送及quiet耗时us":dur+(drain["dur"] if drain else 0),"发送计时范围":
             ("仅提交" if schedule&1 and stage=="DispatchRoCE" else "提交与分离回收" if drain or (early and schedule&1) else "提交和本地完成"),
+            "本机源预取GET字节":pre["args"]["data_bytes"] if pre else 0,"本机源预取推导B":inputs[get_stage,rank,peer] if pre else 0,"本机源预取提交us":pre["dur"] if pre else 0,
             "最终回收us":drain["dur"] if drain else 0,"等对端提交us":wait["dur"] if wait else 0,
             "请求字节/提交及quiet GB/s":None if not dur or (schedule&1 and (stage in ("DispatchRoCE","InputTailRoCE") or early)) else size/(1000*dur)})
     # These intervals share this rank's time axis. Do not sum parallel core times.
@@ -165,7 +172,15 @@ def rank_trace(rank,events,bs,links,hosts,direct=None,inputs=None,schedule=0):
     def overlap_us(a,b):return max(0.,length(a)+length(b)-length(a+b))
     first_tiles=[e for e in events if e["args"]["stage"]=="FC1FirstTile"]
     first_issue=min((e["ts"] for e in first_tiles),default=None)
-    return stages,transfers,{"首个已就绪FC1块开始us":first_issue,
+    act_samples=[(e["ts"],e["ts"]+e["dur"]) for e in events if e["args"]["stage"] in ("ActHeadBlock","ActTailBlock")]
+    down_samples=[(e["ts"],e["ts"]+e["dur"]) for e in events if e["args"]["stage"] in ("DownHeadBlock","DownTailBlock")]
+    prefetch=[(e["ts"],e["ts"]+e["dur"]) for e in events if e["args"]["stage"] in ("LocalHeadGet","LocalTailGet")]
+    netwait=[(e["ts"],e["ts"]+e["dur"]) for e in events if e["args"]["stage"] in ("WaitDispatchRoCE","WaitInputTailRoCE")]
+    late_posts=[(e["ts"],e["ts"]+e["dur"]) for e in events if e["args"]["stage"]=="InputTailRoCE" and e["cat"]=="RoCE"]
+    head_gets=[(e["ts"],e["ts"]+e["dur"]) for e in events if e["args"]["stage"] in ("DispatchUDMA","LocalHeadGet") and e["cat"]=="UDMA"]
+    return stages,transfers,{"后段RoCE提交与首段GET阶段交集us":overlap_us(late_posts,head_gets),
+        "本机源GET提交与跨机到达等待交集us":overlap_us(prefetch,netwait),"SwiGLU与已放行FC2样本交集us":overlap_us(act_samples,down_samples),
+        "首个已就绪FC1块开始us":first_issue,
         "已就绪首块与通信交集us":overlap_us([(e["ts"],e["ts"]+e["dur"]) for e in first_tiles],net),
         "后半FC2与前半Combine交集us":overlap_us(cube_tail,first_combine),
         "前半UDMA与后半Combine交集us":overlap_us(early_net,tail_combine),"打点首入us":first,"打点末出us":last,"打点跨度us":last-first,
@@ -195,6 +210,10 @@ def write_case(folder,result):
             "max_us":float(maxima[j]),"p50_us":float(np.median(us[:,j])),
             "p95_us":float(np.percentile(us[:,j],95)),
             "release_skew_us":details[0]["clock"][j][1]/meta["cycles_per_us"]} for j in range(6)]
+    wave=any(e["args"]["stage"]=="FC2Tail" for e in grouped[0])
+    phys=physical_ids(ids)
+    halves=([phys[:32],phys[32:]] if wave else [phys])
+    slotloads=[np.bincount(x.ravel(),minlength=64*P).reshape(64,P) for x in halves]
     ranks=[]; stages=[]; transfers=[]
     for rank,p in enumerate(details):
         st,tr,t=rank_trace(rank,grouped[rank],bs,links,hosts,direct,inputs,schedule)
@@ -202,18 +221,22 @@ def write_case(folder,result):
         if len(tr)!=expected:raise ValueError(f"EP64 rank {rank}: expected {expected} non-self gateway phases, got {len(tr)}")
         stages.extend(st); transfers.extend(tr)
         rows=p["slot_rows"]; mtiles=sum((x+255)//256 for x in rows)
+        dm=sum(int(((b[rank]+255)//256).sum()) for b in slotloads)
+        shards=sum(int((np.minimum((b[rank]%256+7)//8,limit)+(b[rank]//256)*limit).sum())
+                   for b,limit in zip(slotloads,(32,16))) if schedule&2 else 0
         ranks.append({"rank":rank,"节点":rank//16,"卡":rank%16,
             **{f"正式调用{j+1}us":x for j,x in enumerate(p["us"])},
             "保留三次均值us":float(us[rank,3:].mean()),"实际专家行":sum(rows),
             "活跃物理槽":sum(x>0 for x in rows),"最热槽行数":max(rows),"副本行":rows[-1],
             "M块数(推导)":mtiles,"M块行填充率":sum(rows)/(256*mtiles) if mtiles else None,
-            "FC1输出块数(推导)":12*mtiles,"FC2输出块数(推导)":16*mtiles,
+            "FC1输出块数(推导)":12*mtiles,"FC2输出块数(推导)":16*dm,"FC1列就绪标志(推导)":12*mtiles if schedule&2 else 0,
+            "非空激活分片标志(推导)":shards,
             "对时误差界us":meta["clocks"][rank]["error_bound_cycles"]/meta["cycles_per_us"],**t})
     write_table(folder/"ranks.csv",ranks)
     write_table(folder/"stages.csv",stages)
     write_table(folder/"links.csv",transfers)
     bulk=lambda transport:sum(row["数据请求B(设备)"] for row in transfers if row["传输"]==transport)
-    byte_ok=all(x["数据请求B(设备)"]==x["数据请求B(推导)"] for x in transfers)
+    byte_ok=all(x["数据请求B(设备)"]==x["数据请求B(推导)"] and x["本机源预取GET字节"]==x["本机源预取推导B"] for x in transfers)
     tail=max(ranks,key=lambda r:r["保留三次均值us"])
     hotspot=max((s for s in stages if s["rank"]==tail["rank"] and not s["阶段ID"].startswith("Wait")),
                 key=lambda s:s["区间并集us"])

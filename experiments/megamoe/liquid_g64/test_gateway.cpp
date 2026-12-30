@@ -16,13 +16,28 @@ int main(){
         assert((slot==E)==(unsigned(id)==(src^1U)*E));
         assert(slot!=E || rank==src);
     }
+    for(unsigned cores:{1U,3U,8U,16U,20U,28U})for(unsigned m=1;m<=256;++m){
+        const unsigned owners=cores<16?cores:16,shards=activationShards(m,owners);
+        assert(shards && shards<=2*owners);
+        unsigned next=0;for(unsigned a=0;a<shards;++a){
+            unsigned lo=m*a/shards,hi=m*(a+1)/shards;assert(lo==next && lo<hi);next=hi;
+        }
+        assert(next==m);
+    }
     for(unsigned bs:{4U,10U,60U,448U,512U}){
         Shape shape{64,0,bs,512,28};Layout work(shape);GatewayLayout g(shape);
         assert(work.tileStride>=(64*bs+255)/256);
-        assert(work.needs+P*work.tileStride*4<=work.ready && work.ready+P*work.tileStride*4<=work.scratch);
+        assert(work.needs+P*work.tileStride*4<=work.ready && work.ready+P*work.tileStride*4<=work.projected);
+        assert(work.projected+P*work.tileStride*12*4<=work.activated);
+        assert(work.activated+2*P*work.tileStride*32*4<=work.scratch);
         assert(g.finalPacket(2,2)==g.returns+2*g.packedStride);
         assert(g.finalPacket(0,2)==g.hostReturns && g.finalPacket(3,2)+g.packedStride<=g.returns);
         assert(g.tx+4*uint64_t(bs)*H<=g.bytes && g.control+14*16*512<=g.publish);
+        shape.schedule=FlowNet;GatewayLayout flow(shape);shape.bs=shape.capacity;GatewayLayout full(shape);
+        assert(flow.publish==full.publish && flow.hostInputs==full.hostInputs && flow.inputs==full.inputs);
+        assert(flow.send==full.send && flow.hostReturns==full.hostReturns && flow.returns==full.returns);
+        assert(flow.packedStride==full.packedStride && flow.bytes==full.bytes);
+        assert(flow.header==align((bs+1)*4) && flow.header+bs*K*(H+64)<=flow.packedStride);
         GatewayLayout l({64,0,bs,512,28});
         Memory memory;
         auto mark=[&](unsigned r,uint64_t at,unsigned size,unsigned tag){

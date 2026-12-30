@@ -81,7 +81,7 @@ class Plan:
             boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip()
             visible=os.environ.get("ASCEND_RT_VISIBLE_DEVICES","")
             ranks=[None]*64
-            dist.all_gather_object(ranks,(boot,visible,self.device.index,self.direct_return,self.input_mode,self.schedule))
+            dist.all_gather_object(ranks,(boot,visible,self.device.index,self.direct_return,self.input_mode,self.schedule,self.capacity))
             if len({r[3:] for r in ranks})!=1:raise ValueError('EP64 gateway options differ across ranks')
             hosts={r[0] for r in ranks}
             for first in range(0,64,16):

@@ -190,6 +190,14 @@ struct InputGateway : Gateway {
         const bool ahead=c.schedule&FlowNet;
         unsigned me=c.rank/16;
         Stage wt=wave?Stage::WaitInputTailRoCE:Stage::WaitDispatchRoCE;
+        if(ahead && v!=c.rank%16){
+            // MetaLocal[v] already certified this peer's immutable publish area.
+            // Queue the same-host source without waiting for three unrelated RoCE arrivals.
+            const Stage pre=wave?Stage::LocalTailGet:Stage::LocalHeadGet;
+            tr.begin(pre);
+            unsigned bytes=gets(c.rank/16,l.peer(1,c.rank,v),wave);
+            tr.end(pre);tr.bytes(pre,bytes);
+        }
         if(v<4){
             const unsigned peer=l.peer(0,c.rank,v);
             if(!ahead)postNet(wave,epoch,tr,true);
@@ -207,7 +215,7 @@ struct InputGateway : Gateway {
         }
         tr.begin(st);
         if(peer!=c.rank){
-            for(unsigned h=0;h<4;++h)bytes+=gets(h,peer,wave);
+            for(unsigned h=0;h<4;++h)if(!ahead || h!=c.rank/16)bytes+=gets(h,peer,wave);
             aclshmemx_udma_qp_quiet(peer,0); // local destinations visible before ACK permits reuse
             // Both source segments remain immutable through the second wave.
             // The final ACK covers both GET drains. Local input consumers do not need its round trip.

@@ -7,7 +7,6 @@
 namespace G64 {
 using namespace AscendC;
 #ifdef __DAV_C310_VEC__
-constexpr unsigned T=256;
 __aicore__ inline void copyBytes(GM_ADDR to, GM_ADDR from, uint32_t n) {
     LocalTensor<uint8_t> ub(TPosition::VECCALC,0,16384);
     GlobalTensor<uint8_t> a,b; a.SetGlobalBuffer(from); b.SetGlobalBuffer(to);
@@ -114,33 +113,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void prefix(__gm__ uint32_t* bins,
     }
     Simt::ThreadFence();
 }
-__simt_callee__ inline float bf(float x){return float(Simt::Cast<bfloat16_t,float,RoundMode::CAST_RINT>(x));}
-// Compensate the reciprocal multiply used for FP32 tensor division at half-INT8 ties.
-__simt_callee__ inline float quotient(float x,float d){
-    float inv=1.f/d, q=x*inv;
-    return Simt::Fma(Simt::Fma(-q,d,x),inv,q);
-}
 // The reference materializes the FP32 product before adding it to the ordered sum.
 __simt_callee__ inline float product(float a,float b){return Simt::Fma(a,b,0.f);}
-__simt_callee__ inline int8_t q8(float x){return int8_t(Simt::Rint(Simt::Max(-127.f,Simt::Min(127.f,x))));}
-__simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void activation(__gm__ int32_t* dots,__gm__ uint32_t* pairs,
-    __gm__ float* channel,__gm__ float* xs,__gm__ float* smooth,__gm__ int8_t* out,__gm__ float* ys,
-    unsigned nr,unsigned v,unsigned workers){
-    unsigned tid=Simt::GetThreadIdx<0>(),lane=tid%32;
-    for(unsigned r=v*8+tid/32;r<nr;r+=workers*8){
-        unsigned e=asc_ldcg(pairs+2*r+1); float vals[I/32],peak=0.f;
-        for(unsigned j=0;j<I/32;++j){unsigned i=32*j+lane;
-            float gate=bf((float(asc_ldcg(dots+r*2*I+i))*channel[e*2*I+i])*xs[r]);
-            float up=bf((float(asc_ldcg(dots+r*2*I+I+i))*channel[e*2*I+I+i])*xs[r]);
-            vals[j]=bf((gate*(1.f/(1.f+Simt::Exp(-gate))))*up)*smooth[e*I+i];
-            peak=Simt::Max(peak,Simt::Abs(vals[j]));
-        }
-        peak=Simt::WarpReduceMaxSync(peak); float scale=quotient(peak,127.f);
-        if(!lane) ys[r]=scale;
-        for(unsigned j=0;j<I/32;++j)out[r*I+32*j+lane]=q8(vals[j]*(scale>1.e-32f?quotient(127.f,peak):0.f));
-    }
-    Simt::ThreadFence();
-}
 template<bool Network>
 __simt_callee__ inline __gm__ int8_t* returnPacket(__gm__ uint64_t* peers,uint64_t returned,unsigned stride,Shape c,unsigned tok,__gm__ uint32_t* map){
     if constexpr(Network)if(map)return (__gm__ int8_t*)peers+asc_ldcg(map+2*tok);
@@ -340,11 +314,27 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void foldPlan(GM_ADDR wire,unsigne
     Simt::ThreadFence();
 }
 #endif
+#ifdef __DAV_C310_VEC__
+template<bool Traced>
+__aicore__ inline void directDirectory(const Gateway& gw,__gm__ int32_t* ids,__gm__ uint32_t* map,
+                                       const StageTrace<Traced>& trace){
+    const Shape c=gw.c;const unsigned v=gw.v;
+    trace.begin(Stage::DirectDirectory);
+    for(unsigned s=v;s<c.world;s+=2*c.cores){
+        const unsigned h=s/16;const bool self=s%16==c.rank%16;
+        unsigned pkt=gw.l.finalPacket(h,c.rank/16);
+        Simt::VF_CALL<returnDirectory>(Simt::Dim3{T},ids+s*c.bs*K,
+            self?(__gm__ uint32_t*)(gw.base+pkt):nullptr,c.bs,c.rank/16,map+2*s*c.bs,
+            c.rank%16,unsigned(gw.l.send+gw.l.sourceSlot(s)*gw.l.returnStride),pkt+gw.l.header,self);
+    }
+    trace.end(Stage::DirectDirectory);
+}
+#endif
 // Source-ordered routing chunks split every expert bucket at the same source-rank boundary.
 // Every contribution of a token is in one wave. No intermediate row or wire buffer is added.
 template<unsigned Chunks,bool Network,bool Wave,bool Traced>
 __aicore__ inline void fc2Return(GM_ADDR peersAddr,GM_ADDR tmp,GM_ADDR w2,GM_ADDR m2,GM_ADDR ch2,
-    Shape c,unsigned epoch,const StageTrace<Traced>& trace){
+    Shape c,unsigned epoch,const StageTrace<Traced>& trace,ActivationTiles flow={}){
 #ifdef __NPU_DEVICE__
     Layout l(c);auto* starts=(__gm__ uint32_t*)(tmp+l.starts);
     auto* cut=(__gm__ uint32_t*)(tmp+l.bins)+(Chunks/2)*P;
@@ -361,13 +351,21 @@ __aicore__ inline void fc2Return(GM_ADDR peersAddr,GM_ADDR tmp,GM_ADDR w2,GM_ADD
     auto* map=Network && c.directReturn?(__gm__ uint32_t*)(tmp+l.returnMap):nullptr;
 #endif
     trace.begin(Stage::FC2);
-    Project<I,H,Wave?0:-1>((__gm__ int8_t*)(tmp+l.a2),w2,m2,starts,dots,P,c.cores,cut,c.weights>>2);
+    Project<I,H,Wave?0:-1,false,Traced>((__gm__ int8_t*)(tmp+l.a2),w2,m2,starts,dots,P,c.cores,cut,c.weights>>2,{},&trace,flow);
     trace.end(Stage::FC2);
+#ifdef __DAV_C310_VEC__
+    // Only Combine reads this plan; its existing WaitFC2 rendezvous publishes
+    // all owners' writes. No return-directory build on the path to the first FC1.
+    if constexpr(Network)if(c.directReturn && (c.schedule&FlowNet)){
+        directDirectory(gw,ids,map,trace);
+        PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();
+    }
+#endif
     trace.begin(Stage::WaitFC2);SyncAll<false>();trace.end(Stage::WaitFC2);
     if constexpr(Wave){
         if(GetBlockIdx()/GetTaskRation()<projectionPairs){
             trace.begin(Stage::FC2Tail);
-            Project<I,H,1>((__gm__ int8_t*)(tmp+l.a2),w2,m2,starts,dots,P,projectionPairs,cut,c.weights>>2);
+            Project<I,H,1,false,Traced>((__gm__ int8_t*)(tmp+l.a2),w2,m2,starts,dots,P,projectionPairs,cut,c.weights>>2,{},&trace,flow);
             trace.end(Stage::FC2Tail);
         }
 #ifdef __DAV_C310_VEC__
@@ -413,6 +411,9 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
     auto* starts=(__gm__ uint32_t*)(tmp+l.starts);auto* pairs=(__gm__ uint32_t*)(tmp+l.rows);
     auto* dots=(__gm__ int32_t*)(tmp+l.dots);
     const StageTrace<Traced> trace(stamps);
+    ActivationTiles flow{};
+    if(c.schedule&FlowMath)flow={(__gm__ int32_t*)(tmp+l.projected),(__gm__ int32_t*)(tmp+l.activated),pairs,
+        (__gm__ float*)ch1,(__gm__ float*)(tmp+l.s1),(__gm__ float*)smooth,(__gm__ float*)(tmp+l.s2),l.tileStride};
     unsigned epoch=0;
 #ifdef __DAV_C310_VEC__
     unsigned v=GetBlockIdx(),workers=2*c.cores;
@@ -480,6 +481,7 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
     if(!v)Simt::VF_CALL<prefix<Chunks>>(Simt::Dim3{T},bins,starts);
     SyncAll<true>(); Simt::VF_CALL<route<Chunks,true>>(Simt::Dim3{T},(__gm__ int32_t*)tmp,bins,pairs,inv,(__gm__ uint32_t*)(tmp+l.staged),starts,c,v);
     SyncAll<true>();trace.end(Stage::BuildRoutes);
+    if(flow.up)flow.reset(starts,v,workers);
     if constexpr(Network)if(c.inputMode){
         trace.begin(Stage::InputPlan);input.plan();trace.end(Stage::InputPlan);
         if(c.inputMode==4)input.tiles<true>(0,epoch,trace);
@@ -488,17 +490,8 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
             PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();SyncAll<true>();
         }
     }
-    if constexpr(Network)if(c.directReturn){
-        trace.begin(Stage::DirectDirectory);
-        for(unsigned s=v;s<c.world;s+=workers){
-            const unsigned h=s/16;const bool self=s%16==c.rank%16;
-            unsigned pkt=gw.l.finalPacket(h,c.rank/16);
-            Simt::VF_CALL<returnDirectory>(Simt::Dim3{T},(__gm__ int32_t*)tmp+s*c.bs*K,
-                self?(__gm__ uint32_t*)(wire+pkt):nullptr,c.bs,c.rank/16,(__gm__ uint32_t*)(tmp+l.returnMap)+2*s*c.bs,
-                c.rank%16,unsigned(gw.l.send+gw.l.sourceSlot(s)*gw.l.returnStride),pkt+gw.l.header,self);
-        }
-        trace.end(Stage::DirectDirectory);
-    }
+    if constexpr(Network)if(c.directReturn && !(c.schedule&FlowNet))
+        directDirectory(gw,(__gm__ int32_t*)tmp,(__gm__ uint32_t*)(tmp+l.returnMap),trace);
     unsigned nr=ReadGmBypassDCache(starts+P);
     if(!Network || c.inputMode!=4){
         trace.begin(Stage::GatherRows);
@@ -518,7 +511,7 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
         trace.end(Stage::GatherRows);
     }
 #endif
-    if(Network && c.inputMode==4){PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();}
+    if(flow.up || (Network && c.inputMode==4)){PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();}
     trace.begin(Stage::WaitDispatch);SyncAll<false>();trace.end(Stage::WaitDispatch);
     if(Network && c.inputMode==4){
         if(GetBlockIdx()/GetTaskRation()<8){
@@ -530,23 +523,27 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
             TileSeals seals{(__gm__ uint32_t*)(tmp+l.needs),(__gm__ uint32_t*)(tmp+l.ready),l.tileStride,epoch};
             trace.begin(Stage::RoutedFC1);
             Project<H,2*I,-1,true,Traced>((__gm__ int8_t*)(tmp+l.a1),w1,m1,starts,dots,P,c.cores-8,
-                                          nullptr,c.weights&3U,seals,&trace);
+                                          nullptr,c.weights&3U,seals,&trace,flow);
             trace.end(Stage::RoutedFC1);
         }
     }else{
         trace.begin(Stage::RoutedFC1);
-        Project<H,2*I>((__gm__ int8_t*)(tmp+l.a1),w1,m1,starts,dots,P,c.cores,nullptr,c.weights&3U);
+        Project<H,2*I,-1,false,Traced>((__gm__ int8_t*)(tmp+l.a1),w1,m1,starts,dots,P,c.cores,nullptr,c.weights&3U,{},&trace,flow);
         trace.end(Stage::RoutedFC1);
     }
-    trace.begin(Stage::WaitFC1);SyncAll<false>();trace.end(Stage::WaitFC1);
+    if(flow.up){
+        trace.begin(Stage::ProjectionJoin);nextProjection();trace.end(Stage::ProjectionJoin);
+    }else{
+        trace.begin(Stage::WaitFC1);SyncAll<false>();trace.end(Stage::WaitFC1);
 #ifdef __DAV_C310_VEC__
-    trace.begin(Stage::SwiGLUQuant);
-    Simt::VF_CALL<activation>(Simt::Dim3{T},dots,pairs,(__gm__ float*)ch1,(__gm__ float*)(tmp+l.s1),
-        (__gm__ float*)smooth,(__gm__ int8_t*)(tmp+l.a2),(__gm__ float*)(tmp+l.s2),nr,v,workers);
-    trace.end(Stage::SwiGLUQuant);
+        trace.begin(Stage::SwiGLUQuant);
+        Simt::VF_CALL<activation<2*I>>(Simt::Dim3{T},dots,pairs,(__gm__ float*)ch1,(__gm__ float*)(tmp+l.s1),
+            (__gm__ float*)smooth,(__gm__ int8_t*)(tmp+l.a2),(__gm__ float*)(tmp+l.s2),nr,v,workers);
+        trace.end(Stage::SwiGLUQuant);
 #endif
-    trace.begin(Stage::WaitActivation);SyncAll<false>();trace.end(Stage::WaitActivation);
-    fc2Return<Chunks,Network,Wave>(peersAddr,tmp,w2,m2,ch2,c,epoch,trace);
+        trace.begin(Stage::WaitActivation);SyncAll<false>();trace.end(Stage::WaitActivation);
+    }
+    fc2Return<Chunks,Network,Wave>(peersAddr,tmp,w2,m2,ch2,c,epoch,trace,flow);
 #ifdef __DAV_C310_VEC__
     if constexpr(Network){
         if(!c.directReturn){

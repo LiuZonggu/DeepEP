@@ -3,7 +3,7 @@
 #pragma once
 #include <kernel_operator.h>
 #include <c_api/asc_simd.h>
-#include "stage_trace.hpp"
+#include "activation_flow.hpp"
 namespace G64 {
 constexpr uint32_t tile = 256;
 constexpr uint32_t tileBytes = tile * tile;
@@ -192,6 +192,15 @@ __aicore__ inline void Consume(__gm__ int8_t* x, uint32_t k, uint32_t m, uint32_
 }
 #endif
 
+// Only the local Cube must wait for its two weight producers to retire the
+// previous L1 ring credits. Event 7 is disjoint from data 0..2 and credits 4..6.
+__aicore__ inline void nextProjection(){
+#ifdef __DAV_C310_VEC__
+    asc_sync_intra_arrive(PIPE_MTE3,PeerFlag(get_subblockid(),7));
+#elif defined(__DAV_C310_CUBE__)
+    for(unsigned p=0;p<2;++p)asc_sync_intra_wait(PIPE_MTE1,PeerFlag(p,7));
+#endif
+}
 struct TileSeals {
     __gm__ uint32_t* needs;
     __gm__ uint32_t* ready;
@@ -200,7 +209,7 @@ struct TileSeals {
 template<unsigned K, unsigned N,int Half=-1,bool Stream=false,bool Traced=false>
 __aicore__ inline void Project(__gm__ int8_t* x, GM_ADDR w, GM_ADDR meta, __gm__ uint32_t* starts,
                                __gm__ int32_t* dots, uint32_t experts, uint32_t cores,__gm__ uint32_t* cut=nullptr,unsigned weightMode=0,
-                               TileSeals seals={},const StageTrace<Traced>* tr=nullptr) {
+                               TileSeals seals={},const StageTrace<Traced>* tr=nullptr,ActivationTiles flow={}) {
 #if defined(__DAV_C310_VEC__) || defined(__DAV_C310_CUBE__)
     using namespace AscendC;
 #ifdef __DAV_C310_CUBE__
@@ -214,7 +223,8 @@ __aicore__ inline void Project(__gm__ int8_t* x, GM_ADDR w, GM_ADDR meta, __gm__
     for (uint32_t b=0; b<2; ++b) { SetFlag<HardEvent::V_MTE2>(b); SetFlag<HardEvent::MTE3_V>(b); }
 #endif
     uint32_t sequence=0;
-    bool firstTile=true;
+    bool firstTile=true,sampled=false;
+    const unsigned dstStride=flow.up?H:N;
     constexpr uint32_t columns=N/tile;
     for(unsigned pass=0;pass<(Stream?2U:1U);++pass){
         uint32_t task=GetBlockIdx()/GetTaskRation()-(Stream?8U:0U),begin=0;
@@ -237,6 +247,21 @@ __aicore__ inline void Project(__gm__ int8_t* x, GM_ADDR w, GM_ADDR meta, __gm__
                     if(firstTile)tr->begin(Stage::FC1FirstTile);
 #endif
                 }
+                if constexpr(K==I)if(flow.up){
+                    const unsigned owners=cores<columns?cores:columns;
+                    // A pair may own more than one N column on the 8-pair tail.
+                    // Prepare every shard once, before sending any weights for this M block.
+                    if(col<owners){
+                        auto* done=flow.down+(((Half==1?P:0)+e)*flow.stride+task/columns)*flow.downOwners;
+#ifdef __DAV_C310_VEC__
+                        flow.prepare(e,ReadGmBypassDCache(starts+e),row,m,col,owners,dots,x,done,tr,
+                                     Half==1?Stage::ActTailBlock:Stage::ActHeadBlock,sampled);
+#else
+                        ActivationTiles::wait(done,activationShards(m,owners));
+                        if constexpr(Traced)if(!sampled)tr->begin(Half==1?Stage::DownTailBlock:Stage::DownHeadBlock);
+#endif
+                    }
+                }
                 for (uint32_t g=0;g<K/tile;++g,++sequence) {
 #ifdef __DAV_C310_VEC__
                     Produce(w,meta,((e*columns+col)*(K/64)+g*4+get_subblockid()*2),
@@ -246,9 +271,15 @@ __aicore__ inline void Project(__gm__ int8_t* x, GM_ADDR w, GM_ADDR meta, __gm__
 #endif
                 }
 #ifdef __DAV_C310_CUBE__
-                asc_copy_l0c2gm(dots+uint64_t(row)*N+col*tile,reinterpret_cast<__cc__ int32_t*>(0),
-                    tile,m,N,(m+15)/16*16,asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                asc_copy_l0c2gm(dots+uint64_t(row)*dstStride+col*tile,reinterpret_cast<__cc__ int32_t*>(0),
+                    tile,m,dstStride,(m+15)/16*16,asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
                     asc_unit_flag_mode::ENABLE_UPDATE,QuantMode_t::NoQuant,asc_relu_pre_mode::NONE,false,true,false,false);
+                if constexpr(N==2*I)if(flow.up){
+                    ActivationTiles::columnReady(flow.up+(e*flow.stride+task/columns)*flow.upCols+col);
+                }
+                if constexpr(K==I && Traced)if(flow.up && !sampled){
+                    tr->end(Half==1?Stage::DownTailBlock:Stage::DownHeadBlock);sampled=true;
+                }
                 if constexpr(Stream)if(firstTile){tr->end(Stage::FC1FirstTile);firstTile=false;}
 #endif
             }

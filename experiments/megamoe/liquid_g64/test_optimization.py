@@ -107,12 +107,24 @@ class Optimization(unittest.TestCase):
         self.assertEqual(sum(v[-1]-after[k][-1] for k,v in before.items()),64*15*32)
         args=dict(stage="DispatchUDMA",peer_rank=1,rank=0,qp=0,group=0,engine="AIV1",transport="UDMA",
                   data_bytes=after["DispatchUDMA",0,1][2])
-        data=[dict(args=args,ts=3,dur=2,name="GET ready",cat="UDMA")]
+        pre=after["LocalHeadGet",0,1]
+        data=[dict(args={**args,"data_bytes":args["data_bytes"]-pre},ts=3,dur=2,name="GET ready",cat="UDMA"),
+              dict(args={**args,"stage":"LocalHeadGet","data_bytes":pre},ts=0,dur=1,name="local prefetch",cat="UDMA")]
         links,hosts=traffic_counts(ids)
         row=rank_trace(0,data,4,links,hosts,inputs=after,schedule=1)[1][0]
         self.assertEqual((row["等对端提交us"],row["提交标志B(协议)"]),(0,32))
         with self.assertRaisesRegex(ValueError,"Missing wait"):
-            rank_trace(0,data,4,links,hosts,inputs=before)
+            rank_trace(0,data[:1],4,links,hosts,inputs=before)
+
+    def test_compute_overlap_uses_only_post_acquire_tile_samples(self):
+        from optimization import rank_trace
+        def event(stage,engine,a,b):
+            return dict(name=stage,cat="计算",ts=a,dur=b-a,args=dict(stage=stage,engine=engine,group=0,rank=0))
+        events=[event("FC2","AIC",1,31),event("ActHeadBlock","AIV1",3,19),
+                event("DownHeadBlock","AIC",11,22),event("ActTailBlock","AIV0",33,40),
+                event("DownTailBlock","AIC",42,49)]
+        _,_,metrics=rank_trace(0,events,4,None,None,schedule=2)
+        self.assertEqual(metrics["SwiGLU与已放行FC2样本交集us"],8)
 
     def test_one_case_tables_and_independent_replays(self):
         bs=4

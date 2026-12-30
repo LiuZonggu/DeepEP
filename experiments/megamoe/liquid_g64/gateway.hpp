@@ -12,6 +12,9 @@ struct Gateway {
     GatewayLayout l;
     Shape c;
     unsigned v;
+    __aicore__ uint64_t returnThird() const {
+        return c.directReturn?l.finalPacket(v,c.rank/16):l.send+v*l.packedStride;
+    }
     __aicore__ unsigned putLive(__gm__ uint32_t* map,unsigned peer,unsigned h) const {
         if(peer==c.rank)return 0; // Combine wrote directly into this gateway's outgoing packet.
         auto* slots=map+2*(16*h+v)*c.bs;
@@ -62,7 +65,7 @@ struct Gateway {
             unsigned dataBytes=0;
             for(unsigned h=first;h<(phase==2?4U:1U);++h){
                 if(phase==2 && map){dataBytes+=putLive(map,peer,h);continue;}
-                const auto packet=c.directReturn?l.finalPacket(v,c.rank/16):l.send+v*l.packedStride;
+                const auto packet=phase==3?returnThird():0;
                 const unsigned live=phase==3?ReadGmBypassDCache((__gm__ uint32_t*)(base+packet)+c.bs):0;
                 auto part=l.transfer(phase,c.rank,v,h,c.bs,live);
                 if(phase==3 && c.directReturn){if(v==me)continue;part.src=packet;}

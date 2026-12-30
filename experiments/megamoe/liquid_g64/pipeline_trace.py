@@ -11,7 +11,10 @@ GATEWAYS = {"DispatchRoCE": ("Dispatch", False), "DispatchUDMA": ("Dispatch", Tr
 INPUT_NET={"InputMetaRoCE":("输入元数据",False),"InputMetaUDMA":("输入元数据",True),
            "InputTailRoCE":("后段输入",False),"InputTailUDMA":("后段输入",True)}
 WAVE_STAGES={"ReturnUDMAFirst","FC2Tail","WaitFC2Tail","CombineTail"}
-LABELS = {"InputStream":"输入生产核","FirstEarlySeal":"首个完整早段 M 块","FirstLateSeal":"首个完整后段 M 块",
+FLOW_SAMPLES={"ActHeadBlock","ActTailBlock","DownHeadBlock","DownTailBlock"}
+LABELS = {"ProjectionJoin":"本核组权重环交接","ActHeadBlock":"已就绪的 SwiGLU 分片（首例）",
+          "ActTailBlock":"后波 SwiGLU 分片（首例）","DownHeadBlock":"已放行 FC2 输出块（首例）",
+          "DownTailBlock":"已放行后波 FC2 输出块（首例）","InputStream":"输入生产核","FirstEarlySeal":"首个完整早段 M 块","FirstLateSeal":"首个完整后段 M 块",
           "FC1FirstTile":"FC1 首个已就绪的输出块","InputPlan":"输入分桶和紧凑打包","InputGrant":"发布并等待首段读授权","InputTailGrant":"发布并等待后段读授权","DirectDirectory":"有效回包目录与地址","FC2Tail":"后半批 FC2","WaitFC2Tail":"等待两波任务交接","CombineTail":"后半批卡内加权 + INT8 量化","Publish":"Dispatch 输入打包", "ReadMetadata":"读取路由元数据",
           "BuildRoutes":"路由计数 / 前缀和 / 建表", "GatherRows":"收集专家输入行", "RoutedFC1":"路由专家 FC1",
           "SwiGLUQuant":"SwiGLU + INT8 量化", "FC2":"FC2", "CombineQuant":"卡内加权 + INT8 量化",
@@ -35,12 +38,19 @@ def describe(stage, rank, lane, selective=False, schedule=0):
         transport = "本卡复制" if peer==rank else ("UDMA" if local else "RoCE")
         if stage!=gate and peer==rank:raise ValueError("Self copy cannot wait on a remote peer")
         op = "等对端提交" if stage!=gate else ("复制" if peer==rank else "发送及本地完成")
+        if stage==gate and peer==rank and selective and stage in ("DispatchUDMA","InputTailUDMA","DispatchRoCE","InputTailRoCE") and schedule&1:
+            op="复用本地缓冲"
         if selective and stage in ("DispatchUDMA","InputTailUDMA") and peer!=rank:op="按需 GET 及本地完成"
         if schedule&1 and stage in ("DispatchRoCE","InputTailRoCE","ReturnUDMAFirst") and peer!=rank:
             op="提交（完成确认延后）"
         args = {"peer_rank":peer,"transport":transport}
         if peer!=rank:args["qp"]=0 if local else 1
         return f"{phase} · {transport} · {op}", "等待对端" if stage!=gate else transport, args
+    if stage in ("LocalHeadGet","LocalTailGet"):
+        v=group*2+sub-1
+        if not sub or not 0<=v<16 or v==rank%16:raise ValueError("Invalid local-source GET lane")
+        return ("首段" if stage=="LocalHeadGet" else "后段")+" · 本机源 GET 提交","UDMA",{
+            "peer_rank":16*(rank//16)+v,"qp":0,"transport":"UDMA"}
     if stage=="InputNetDrain":
         host=group*2+sub-1
         if not sub or not 0<=host<4 or host==rank//16:raise ValueError("Invalid RoCE drain lane")
@@ -53,7 +63,8 @@ def describe(stage, rank, lane, selective=False, schedule=0):
     name=LABELS[stage]
     if stage in ("RoutedFC1","FC2","FC2Tail"):
         return name+(" · Cube" if sub==0 else " · W4 解码 / 供数"),"计算",{}
-    if stage.startswith("Wait"):return name,"核间屏障",{}
+    if stage.startswith("Wait") or stage=="ProjectionJoin":return name,"核间屏障",{}
+    if stage in FLOW_SAMPLES:return name,"计算",{}
     return name,("计算" if stage in ("SwiGLUQuant","CombineQuant","CombineTail","FoldBF16") else "路由与搬运"),{}
 
 
@@ -80,7 +91,10 @@ def write_trace(folder, names, stamps, clocks, *, bs, load, cycles_per_us, refer
     if not selective:skip.add("InputCredit")
     if not (direct or selective) or schedule&1:skip.add("ReturnCredit")
     if schedule&1:skip.add("WaitDispatchUDMA")
-    else:skip.add("InputNetDrain")
+    else:skip.update(("InputNetDrain","LocalHeadGet","LocalTailGet"))
+    skip.update(FLOW_SAMPLES) # optional samples on the first nonempty shard per lane/pass
+    if schedule&2:skip.update(("WaitFC1","WaitActivation","SwiGLUQuant"))
+    else:skip.add("ProjectionJoin")
     # Empty experts / empty early or late subsets need not publish a tile.
     skip.update(("FirstEarlySeal","FirstLateSeal","FC1FirstTile"))
     skip.add("GatherRows" if streaming else "InputStream")
@@ -101,7 +115,7 @@ def write_trace(folder, names, stamps, clocks, *, bs, load, cycles_per_us, refer
             for i in np.flatnonzero(valid[rank,lane]):
                 start,end,data_bytes=map(int,stamps[rank,lane,i]); stage=names[i]
                 label,category,extra=describe(stage,rank,lane,selective,schedule)
-                if stage in GATEWAYS or stage in INPUT_NET or stage=="ReturnUDMAFirst":
+                if stage in GATEWAYS or stage in INPUT_NET or stage in ("ReturnUDMAFirst","LocalHeadGet","LocalTailGet"):
                     if data_bytes<0 or (not (direct or selective) and data_bytes==0):raise ValueError(f"Missing gateway byte count: rank {rank}, lane {lane}, {stage}")
                     extra["data_bytes"]=data_bytes  # sum of actual transfer descriptors; excludes commit
                 events.append(dict(ph="X",pid=pid,tid=tid,name=label,cat=category,

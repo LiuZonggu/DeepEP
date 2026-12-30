@@ -19,9 +19,13 @@ struct Shape { uint32_t world, rank, bs, capacity, cores, weights, directReturn,
 #else
 #define G64_HD inline
 #endif
+G64_HD unsigned activationShards(unsigned rows,unsigned pairs){
+    const unsigned batches=(rows+7)/8; // eight SIMT warps process eight independent rows
+    return batches<2*pairs?batches:2*pairs;
+}
 G64_HD uint64_t align(uint64_t v) { return (v+511)/512*512; }
 struct Layout {
-    uint64_t ids, probs, inputs, returns, wire, bins, starts, rows, inverse, a1, s1, a2, s2, dots, staged, returnMap, inputMap, inputCount, needs, ready, scratch;
+    uint64_t ids, probs, inputs, returns, wire, bins, starts, rows, inverse, a1, s1, a2, s2, dots, staged, returnMap, inputMap, inputCount, needs, ready, projected, activated, scratch;
     unsigned tileStride;
     G64_HD explicit Layout(Shape c) {
         uint64_t tokens=uint64_t(c.world)*c.capacity, hits=tokens*K;
@@ -38,7 +42,8 @@ struct Layout {
         inputCount=inputMap+align((c.world+4)*c.capacity*4);
         tileStride=(tokens+255)/256; // worst case: every source token chooses this expert once
         needs=inputCount+512;ready=needs+align(P*tileStride*4);
-        scratch=ready+align(P*tileStride*4);
+        projected=ready+align(P*tileStride*4);activated=projected+align(P*tileStride*(2*I/256)*4);
+        scratch=activated+align(2*P*tileStride*(2*H/256)*4);
     }
 };
 struct GatewayLayout {
@@ -60,12 +65,15 @@ struct GatewayLayout {
     uint32_t inputStride,returnStride,header,packedStride;
     G64_HD static uint32_t packet(uint32_t bs){return bs*(H+4+2*K*4);}
     G64_HD explicit GatewayLayout(Shape c){
-        inputStride=align(packet(c.bs)); returnStride=align(c.bs*(H+64));
-        header=align((c.bs+1)*4);packedStride=align(header+K*c.bs*(H+64));
+        // When cross-epoch credit is shared, keep incoming metadata from aliasing
+        // an earlier invocation's final output, even if consecutive BS values differ.
+        const uint32_t cap=c.schedule&FlowNet?c.capacity:c.bs;
+        inputStride=align(packet(cap));returnStride=align(cap*(H+64));
+        header=align((c.bs+1)*4);packedStride=align(align((cap+1)*4)+K*cap*(H+64));
         flags=512;control=flags+4*16*512;publish=control+14*16*512;hostInputs=publish+inputStride;
         inputs=hostInputs+4*inputStride;send=inputs+64*inputStride;
         hostReturns=send+64*returnStride;returns=hostReturns+64*returnStride;
-        tx=returns+4*packedStride;bytes=tx+4*uint64_t(c.bs)*H;
+        tx=returns+4*packedStride;bytes=tx+4*uint64_t(cap)*H;
     }
 };
 #undef G64_HD
