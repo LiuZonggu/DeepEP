@@ -12,7 +12,8 @@ inline int physicalId(int logical,unsigned source,unsigned world){
     if(unsigned(logical)==(source^1U)*E)return source*P+E;
     return (unsigned(logical)/E)*P+unsigned(logical)%E;
 }
-struct Shape { uint32_t world, rank, bs, capacity, cores, weights, directReturn, inputMode; };
+enum Schedule : unsigned { FlowNet=1U, FlowMath=2U };
+struct Shape { uint32_t world, rank, bs, capacity, cores, weights, directReturn, inputMode, schedule; };
 #ifdef __NPU_DEVICE__
 #define G64_HD __aicore__ inline
 #else

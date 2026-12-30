@@ -69,15 +69,15 @@ struct InputGateway : Gateway {
         PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();
         WriteGmBypassDCache((__gm__ uint32_t*)ctl(tag,lane),epoch);
     }
-    __aicore__ void flag(bool local,unsigned tag,unsigned me,unsigned peer) const {
+    __aicore__ void flag(bool local,unsigned tag,unsigned me,unsigned peer,bool drain=true) const {
         GM_ADDR to=ctl(tag,me);
         if(local){
             aclshmemx_udma_qp_put_nbi<uint8_t,PIPE_S,ACLSHMEMX_UDMA_OP_CONFIG_SO>(to,base,nullptr,32,peer,0);
-            aclshmemx_udma_qp_quiet(peer,0);
+            if(drain)aclshmemx_udma_qp_quiet(peer,0);
         }else{
             auto* ub=reinterpret_cast<__ubuf__ uint8_t*>(1024);
             aclshmemx_roce_qp_put_nbi<uint8_t>(to,base,ub,4,peer,1,7);
-            aclshmemx_roce_qp_quiet<uint8_t>(peer,1,ub,7);
+            if(drain)aclshmemx_roce_qp_quiet<uint8_t>(peer,1,ub,7);
         }
     }
     // In replay the previous consumer may still be reading these same symmetric addresses.
@@ -100,7 +100,9 @@ struct InputGateway : Gateway {
     }
     template<bool Traced>
     __aicore__ void metadata(unsigned epoch,const StageTrace<Traced>& tr) const {
-        PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();SyncAll<true>();
+        // The same lane grants credit and submits metadata on its own QP. Other
+        // lanes need not finish their credit exchange before this one can send.
+        if(!(c.schedule&FlowNet)){PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();SyncAll<true>();}
         for(unsigned step=0;step<2;++step){
             const bool local=step!=0;const unsigned me=local?c.rank%16:c.rank/16;
             const unsigned tag=local?MetaLocal:MetaNet;
@@ -143,7 +145,9 @@ struct InputGateway : Gateway {
             unsigned pos=(x&65535U)+((x&InputEarly)?0:count(64+h)&65535U);
             copyBytes(base+l.tx+(uint64_t(h)*c.bs+pos)*H,base+l.publish+t*H,H);
         }
-        PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();SyncAll<true>();
+        // TX rows are not read by tileNeeds or returnDirectory. The existing
+        // mixed WaitDispatch rendezvous publishes the writes before the first send.
+        if(!(c.schedule&FlowNet)){PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();SyncAll<true>();}
     }
     __aicore__ unsigned gets(unsigned h,unsigned peer,unsigned wave) const {
         unsigned s=16*h+v,head=count(s)&65535U,first=0,src=0,n=0,bytes=0;
@@ -162,33 +166,39 @@ struct InputGateway : Gateway {
         }
         return bytes;
     }
-    // Only AIVs 0..15 enter. No whole-core barrier in this path: compute groups may be running.
+    template<bool Traced>
+    __aicore__ void postNet(unsigned wave,unsigned epoch,const StageTrace<Traced>& tr,bool drain) const {
+        const unsigned me=c.rank/16,peer=l.peer(0,c.rank,v);
+        const Stage st=wave?Stage::InputTailRoCE:Stage::DispatchRoCE;
+        unsigned bytes=0;tr.begin(st);
+        if(peer!=c.rank){
+            unsigned n=count(64+v),first=wave?(n&65535U):0;
+            unsigned rows=c.inputMode==1?c.bs:(wave?n>>16:n&65535U);
+            if(rows){
+                auto from=c.inputMode==1?l.publish:l.tx+(uint64_t(v)*c.bs+first)*H;
+                auto to=l.hostInputs+me*l.inputStride+first*H;
+                aclshmemx_roce_qp_put_nbi<uint8_t>(base+to,base+from,reinterpret_cast<__ubuf__ uint8_t*>(1024),rows*H,peer,1,7);
+                bytes=rows*H;
+            }
+            flag(false,Net0+wave,me,peer,drain);
+        }
+        tr.end(st);tr.bytes(st,bytes);
+    }
+    // Only AIVs 0..15 enter; these owners are independent of the FC1 compute group.
     template<bool Traced>
     __aicore__ void payload(unsigned wave,unsigned epoch,const StageTrace<Traced>& tr) const {
+        const bool ahead=c.schedule&FlowNet;
         unsigned me=c.rank/16;
-        Stage st=wave?Stage::InputTailRoCE:Stage::DispatchRoCE;
         Stage wt=wave?Stage::WaitInputTailRoCE:Stage::WaitDispatchRoCE;
         if(v<4){
-            unsigned peer=l.peer(0,c.rank,v),bytes=0;
-            tr.begin(st);
-            if(peer!=c.rank){
-                unsigned n=count(64+v),first=wave?(n&65535U):0;
-                unsigned rows=c.inputMode==1?c.bs:(wave?n>>16:n&65535U);
-                if(rows){
-                    auto from=c.inputMode==1?l.publish:l.tx+(uint64_t(v)*c.bs+first)*H;
-                    auto to=l.hostInputs+me*l.inputStride+first*H;
-                    aclshmemx_roce_qp_put_nbi<uint8_t>(base+to,base+from,reinterpret_cast<__ubuf__ uint8_t*>(1024),rows*H,peer,1,7);
-                    bytes=rows*H;
-                }
-                flag(false,Net0+wave,me,peer);
-            }
-            tr.end(st);tr.bytes(st,bytes);
+            const unsigned peer=l.peer(0,c.rank,v);
+            if(!ahead)postNet(wave,epoch,tr,true);
             if(peer!=c.rank){tr.begin(wt);wait(Net0+wave,v,epoch);tr.end(wt);}
             mark(NetDone0+wave,v,epoch);
         }
         for(unsigned i=0;i<4;++i)wait(NetDone0+wave,i,epoch);
         me=c.rank%16;unsigned peer=l.peer(1,c.rank,v),bytes=0;
-        st=wave?Stage::InputTailUDMA:Stage::DispatchUDMA;
+        Stage st=wave?Stage::InputTailUDMA:Stage::DispatchUDMA;
         wt=wave?Stage::WaitInputTailUDMA:Stage::WaitDispatchUDMA;
         if(peer!=c.rank){
             // A gateway advertises its own four source slices, before either peer reads them.
@@ -199,10 +209,12 @@ struct InputGateway : Gateway {
         if(peer!=c.rank){
             for(unsigned h=0;h<4;++h)bytes+=gets(h,peer,wave);
             aclshmemx_udma_qp_quiet(peer,0); // local destinations visible before ACK permits reuse
-            flag(true,Ack0+wave,me,peer);
+            // Both source segments remain immutable through the second wave.
+            // The final ACK covers both GET drains. Local input consumers do not need its round trip.
+            if(!ahead || wave)flag(true,Ack0+wave,me,peer,!ahead);
         }
         tr.end(st);tr.bytes(st,bytes);
-        if(peer!=c.rank){tr.begin(wt);wait(Ack0+wave,v,epoch);tr.end(wt);}
+        if(peer!=c.rank && !ahead){tr.begin(wt);wait(Ack0+wave,v,epoch);tr.end(wt);}
     }
     // Map construction and publication use identical ownership. No tile is shared by two AIVs.
     template<bool Build,bool Traced>
@@ -239,9 +251,26 @@ struct InputGateway : Gateway {
     }
     template<bool Traced>
     __aicore__ void stream(unsigned epoch,const StageTrace<Traced>& tr) const {
+        if((c.schedule&FlowNet) && v<4){
+            postNet(0,epoch,tr,false);
+            postNet(1,epoch,tr,false);
+        }
         for(unsigned wave=0;wave<2;++wave){
             payload(wave,epoch,tr);mark(Got0+wave,v,epoch);
             tiles<false>(wave,epoch,tr);
+        }
+        if(c.schedule&FlowNet){
+            unsigned peer=l.peer(1,c.rank,v);
+            if(peer!=c.rank){
+                tr.begin(Stage::WaitInputTailUDMA);
+                aclshmemx_udma_qp_quiet(peer,0);wait(Ack1,v,epoch);
+                tr.end(Stage::WaitInputTailUDMA);
+            }
+            if(v<4 && v!=c.rank/16){
+                tr.begin(Stage::InputNetDrain);
+                aclshmemx_roce_qp_quiet<uint8_t>(l.peer(0,c.rank,v),1,reinterpret_cast<__ubuf__ uint8_t*>(1024),7);
+                tr.end(Stage::InputNetDrain);
+            }
         }
     }
     __aicore__ void gather(unsigned r) const {

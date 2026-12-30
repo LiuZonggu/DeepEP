@@ -100,7 +100,7 @@ def pipeline(plan,stream,x,s,idx,probs,w1,w2,smooth,y,out,load,pmu):
     if not plan.rank:
         raw=ranks.cpu().numpy().reshape(plan.world,-1)
         write_trace(out,names,raw[:,5:].reshape(plan.world,*markers.shape),raw[:,:5],
-                    bs=len(x),load=load,cycles_per_us=clock.cycles_per_us,reference=reference[0],release_skew=skew)
+                    bs=len(x),load=load,schedule=plan.schedule,cycles_per_us=clock.cycles_per_us,reference=reference[0],release_skew=skew)
     return matches
 
 
@@ -133,7 +133,7 @@ def run(args):
         nodes=[None]*w
         dist.all_gather_object(nodes,node_info(args.library) if rank%16==0 else None)
         if rank==0:
-            manifest=dict(nodes=[n for n in nodes if n],bs=args.bs,loads=args.loads,ep=w,direct_return=plan.direct_return,input_mode=plan.input_mode,
+            manifest=dict(nodes=[n for n in nodes if n],bs=args.bs,loads=args.loads,ep=w,direct_return=plan.direct_return,input_mode=plan.input_mode,schedule=plan.schedule,
                 H=H,I=I,topk=8,cores=plan.cores,accuracy_only=args.accuracy_only,pmu_requested=args.pmu,
                 ab=args.ab,settings={key:os.environ.get(key,"0") for key in
                     ("G64_WEIGHT_FRAME","G64_SPLIT_DECODE","G64_RETURN_OVERLAP")},
@@ -186,7 +186,7 @@ def run(args):
                                                   for t in sorted(pmu_dir.rglob(pat))]
             details=[None]*w;dist.all_gather_object(details,per);graph.reset()
             acc=all(p["finite"] and p["different"]==0 for p in details)
-            result=dict(ep=w,bs=bs,load=name,direct_return=plan.direct_return,input_mode=plan.input_mode,target_us=TARGET[bs],accuracy=acc,
+            result=dict(ep=w,bs=bs,load=name,direct_return=plan.direct_return,input_mode=plan.input_mode,schedule=plan.schedule,target_us=TARGET[bs],accuracy=acc,
                         different=sum(p["different"] for p in details),routing=metrics,ranks=details)
             if not args.accuracy_only:
                 times=[max(p["us"][j] for p in details) for j in range(6)]

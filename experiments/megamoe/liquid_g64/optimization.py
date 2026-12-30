@@ -67,7 +67,7 @@ def direct_return_counts(ids):
     return counts
 
 
-def input_counts(ids,mode):
+def input_counts(ids,mode,schedule=0):
     """Independent route oracle: issuing rank, physical peer and actual data PUT/GET direction."""
     phy=physical_ids(ids);dst=phy//P;bs=ids.shape[1];out={}
     for host in range(4):
@@ -97,12 +97,12 @@ def input_counts(ids,mode):
                             # The local scatter writes original token positions. Consecutive
                             # selected tokens in the same phase also lie consecutively in compact source.
                             runs+=1+int(np.count_nonzero(np.diff(tokens)!=1))
-                    out[local,r,peer]=(rows,rows,rows*4096,0,runs,64) # grant + read-done
+                    out[local,r,peer]=(rows,rows,rows*4096,0,runs,32 if schedule&1 and not wave else 64) # grant + read-done
                     out["InputMetaUDMA",r,peer]=(4*bs,4*bs,4*bs*68,4,0,32)
     return out
 
 
-def rank_trace(rank,events,bs,links,hosts,direct=None,inputs=None):
+def rank_trace(rank,events,bs,links,hosts,direct=None,inputs=None,schedule=0):
     groups=defaultdict(list); by_stage={}
     cube=[]; net=[]; peer_wait=[]; barrier=[]; cube_tail=[]; early_net=[]; first_combine=[]; tail_combine=[]
     for e in events:
@@ -145,13 +145,19 @@ def rank_trace(rank,events,bs,links,hosts,direct=None,inputs=None):
             slots=live;predicted=live*4160;requests=int(direct[rank,peer])
         reuse=by_stage.get(("InputCredit" if stage=="InputMetaRoCE" else "ReturnCredit",peer)) if stage in ("InputMetaRoCE","ReturnRoCE") else None
         if stage=="ReturnRoCE" and reuse:flags+=4
+        wait=by_stage.get(("Wait"+stage,peer))
+        if wait is None and not (stage=="DispatchUDMA" and schedule&1):
+            raise ValueError(f"Missing wait for {stage}, rank {rank}, peer {peer}")
+        drain=by_stage.get(("InputNetDrain",peer)) if stage=="InputTailRoCE" else None
         transfers.append({"发送rank":rank,"对端rank":peer,"阶段":stage,"传输":a["transport"],"QP":a["qp"],
             "发起及quiet核组":a["group"],"AIV":a["engine"],"数据PUT数":requests,"数据GET数":gets,"数据请求B(设备)":size,
-            "对端缓冲复用交接us":reuse["dur"] if reuse else 0,"前半UDMA字节":early_bytes,"前半UDMA提交至quiet_us":early_us,
+            "对端缓冲复用交接us":reuse["dur"] if reuse else 0,"前半UDMA字节":early_bytes,"前半UDMA时间us":early_us,"前半UDMA提交至quiet_us":None if early and schedule&1 else early_us,
             "提交标志B(协议)":flags,"数据请求B(推导)":predicted,
             "有效行(路由)":live,"发送行槽(协议)":slots,
-            "发送及quiet耗时us":dur,"等对端提交us":by_stage[("Wait"+stage,peer)]["dur"],
-            "请求字节/提交及quiet GB/s":size/(1000*dur) if dur else None})
+            "发送及quiet耗时us":dur+(drain["dur"] if drain else 0),"发送计时范围":
+            ("仅提交" if schedule&1 and stage=="DispatchRoCE" else "提交与分离回收" if drain or (early and schedule&1) else "提交和本地完成"),
+            "最终回收us":drain["dur"] if drain else 0,"等对端提交us":wait["dur"] if wait else 0,
+            "请求字节/提交及quiet GB/s":None if not dur or (schedule&1 and (stage in ("DispatchRoCE","InputTailRoCE") or early)) else size/(1000*dur)})
     # These intervals share this rank's time axis. Do not sum parallel core times.
     c,n=length(cube),length(net)
     overlap=max(0.,min(c,n,c+n-length(cube+net)))
@@ -174,7 +180,8 @@ def write_case(folder,result):
         raise ValueError("Saved logical routes do not match the measured case")
     links,hosts=traffic_counts(ids)
     mode=result.get('input_mode',0)
-    inputs=input_counts(ids,mode) if mode else None
+    schedule=result.get('schedule',0)
+    inputs=input_counts(ids,mode,schedule) if mode else None
     direct=direct_return_counts(ids) if result.get("direct_return") else None
     doc=json.loads((folder/"pipeline.json").read_text())
     meta=doc["otherData"]; grouped=defaultdict(list)
@@ -190,7 +197,7 @@ def write_case(folder,result):
             "release_skew_us":details[0]["clock"][j][1]/meta["cycles_per_us"]} for j in range(6)]
     ranks=[]; stages=[]; transfers=[]
     for rank,p in enumerate(details):
-        st,tr,t=rank_trace(rank,grouped[rank],bs,links,hosts,direct,inputs)
+        st,tr,t=rank_trace(rank,grouped[rank],bs,links,hosts,direct,inputs,schedule)
         expected=36+18*(int(mode>0)+int(mode>=3))
         if len(tr)!=expected:raise ValueError(f"EP64 rank {rank}: expected {expected} non-self gateway phases, got {len(tr)}")
         stages.extend(st); transfers.extend(tr)

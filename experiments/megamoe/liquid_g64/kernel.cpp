@@ -455,6 +455,7 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
     }
     if(v<c.bs || v<3)trace.end(Stage::Publish);
     if constexpr(Network){
+        if(c.schedule&FlowNet){PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();}
         SyncAll<true>();epoch=ReadGmBypassDCache((__gm__ uint32_t*)wire);
         if(c.inputMode){
             input.credit(false,epoch,trace);
@@ -569,7 +570,9 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
             }
             trace.end(Stage::PackReturn);
         }
-        if(c.directReturn || c.inputMode)input.credit(true,epoch,trace);
+        // InputCredit already established that this same peer retired the previous
+        // invocation's Fold. The receive window is reserved through the current Return.
+        if((c.directReturn || c.inputMode) && !(c.schedule&FlowNet))input.credit(true,epoch,trace);
         gw.exchange(3,epoch,trace);
     }else rankBarrier(peers,c,v);
     trace.begin(Stage::FoldBF16);

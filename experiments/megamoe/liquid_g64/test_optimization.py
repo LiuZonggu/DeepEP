@@ -98,6 +98,22 @@ class Optimization(unittest.TestCase):
         self.assertEqual(a["DispatchRoCE",0,32],(0,0,0,0,0,4))
         self.assertEqual(input_counts(ids,1)["DispatchRoCE",0,32],(0,4,16384,1,0,4))
 
+    def test_split_get_readiness_precedes_release_and_wire_sizes_are_unchanged(self):
+        from optimization import input_counts,rank_trace
+        ids=np.tile(np.array([10,11,12,13,14,15,16,17],np.int32),(64,4,1))
+        before=input_counts(ids,4);after=input_counts(ids,4,1)
+        for key in before:
+            self.assertEqual(before[key][:5],after[key][:5])
+        self.assertEqual(sum(v[-1]-after[k][-1] for k,v in before.items()),64*15*32)
+        args=dict(stage="DispatchUDMA",peer_rank=1,rank=0,qp=0,group=0,engine="AIV1",transport="UDMA",
+                  data_bytes=after["DispatchUDMA",0,1][2])
+        data=[dict(args=args,ts=3,dur=2,name="GET ready",cat="UDMA")]
+        links,hosts=traffic_counts(ids)
+        row=rank_trace(0,data,4,links,hosts,inputs=after,schedule=1)[1][0]
+        self.assertEqual((row["等对端提交us"],row["提交标志B(协议)"]),(0,32))
+        with self.assertRaisesRegex(ValueError,"Missing wait"):
+            rank_trace(0,data,4,links,hosts,inputs=before)
+
     def test_one_case_tables_and_independent_replays(self):
         bs=4
         with tempfile.TemporaryDirectory() as d:

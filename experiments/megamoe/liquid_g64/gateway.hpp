@@ -40,13 +40,17 @@ struct Gateway {
                 base+part.dst,base+part.src,nullptr,part.len,peer,0);
             bytes+=part.len;
         }
-        if(peer!=c.rank)aclshmemx_udma_qp_quiet(peer,0);
+        // Both halves use this same SQ, disjoint immutable source records, and a
+        // final ordered commit+quiet. The first half needs no local completion yet.
+        if(peer!=c.rank && !(c.schedule&FlowNet))aclshmemx_udma_qp_quiet(peer,0);
         trace.end(Stage::ReturnUDMAFirst);trace.bytes(Stage::ReturnUDMAFirst,bytes);
     }
     template<bool Traced>
     __aicore__ void exchange(unsigned phase,unsigned epoch,const StageTrace<Traced>& trace,unsigned first=0,__gm__ uint32_t* map=nullptr) const {
         using namespace AscendC;
-        PipeBarrier<PIPE_ALL>(); DataSyncBarrier<MemDsbT::DDR>(); SyncAll<true>();
+        if(!(phase==3 && c.directReturn && (c.schedule&FlowNet))){
+            PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();SyncAll<true>();
+        }else DataSyncBarrier<MemDsbT::DDR>(); // phase 2 already joined all final-packet writers
         const bool local=l.local(phase);
         const unsigned me=local?c.rank%16:c.rank/16;
         if(v<(local?16:4)){

@@ -11,7 +11,7 @@ H, I, K = 4096, 1536, 8
 
 
 class Shape(C.Structure):
-    _fields_ = [(f, C.c_uint32) for f in ("world", "rank", "bs", "capacity", "cores", "weights", "direct_return", "input_mode")]
+    _fields_ = [(f, C.c_uint32) for f in ("world", "rank", "bs", "capacity", "cores", "weights", "direct_return", "input_mode", "schedule")]
 
 
 def exchange_partner(tensor):
@@ -72,12 +72,16 @@ class Plan:
         modes=("dense","get","compact","priority","overlap")
         self.input_mode=modes.index(os.getenv("G64_INPUT_MODE","dense")) if self.world==64 else 0
         self.direct_return=os.getenv('G64_DIRECT_RETURN','0')=='1' and self.world==64
+        schedules={"base":0,"net":1,"math":2,"full":3}
+        self.schedule=schedules[os.getenv("G64_PIPELINE","base")]
+        if self.world==16:self.schedule&=2
+        if self.schedule&1 and self.input_mode!=4:raise ValueError("Network pipelining requires G64_INPUT_MODE=overlap")
         self.gateway=self.mailbox=0
         if self.world==64:
             boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip()
             visible=os.environ.get("ASCEND_RT_VISIBLE_DEVICES","")
             ranks=[None]*64
-            dist.all_gather_object(ranks,(boot,visible,self.device.index,self.direct_return,self.input_mode))
+            dist.all_gather_object(ranks,(boot,visible,self.device.index,self.direct_return,self.input_mode,self.schedule))
             if len({r[3:] for r in ranks})!=1:raise ValueError('EP64 gateway options differ across ranks')
             hosts={r[0] for r in ranks}
             for first in range(0,64,16):
@@ -144,6 +148,7 @@ class Plan:
         shape.weights=mode1|(mode2<<2)
         shape.direct_return=self.direct_return
         shape.input_mode=self.input_mode
+        shape.schedule=self.schedule
         if stamps is not None:
             if self.world!=64:raise ValueError("Gateway pipeline tracing requires EP64")
             self.lib.g64_trace_stages.restype=C.c_char_p

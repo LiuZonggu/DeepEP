@@ -19,10 +19,10 @@ LABELS = {"InputStream":"输入生产核","FirstEarlySeal":"首个完整早段 M
           "WaitDispatch":"等待 Dispatch 就绪", "WaitFC1":"等待 FC1 完成",
           "WaitActivation":"等待激活完成", "WaitFC2":"等待 FC2 完成"}
 COLORS = {"计算":"#126c87", "路由与搬运":"#778596", "RoCE":"#db7720", "UDMA":"#36966e",
-          "本卡复制":"#8d76ac", "等待对端":"#c35668", "核间屏障":"#bac3c9"}
+          "等待本地队列":"#a6874b","本卡复制":"#8d76ac", "等待对端":"#c35668", "核间屏障":"#bac3c9"}
 
 
-def describe(stage, rank, lane, selective=False):
+def describe(stage, rank, lane, selective=False, schedule=0):
     group, sub = divmod(lane, 3)
     gate = stage.removeprefix("Wait")
     portals={**GATEWAYS,**INPUT_NET,"ReturnUDMAFirst":("Combine 前半",True)}
@@ -36,9 +36,15 @@ def describe(stage, rank, lane, selective=False):
         if stage!=gate and peer==rank:raise ValueError("Self copy cannot wait on a remote peer")
         op = "等对端提交" if stage!=gate else ("复制" if peer==rank else "发送及本地完成")
         if selective and stage in ("DispatchUDMA","InputTailUDMA") and peer!=rank:op="按需 GET 及本地完成"
+        if schedule&1 and stage in ("DispatchRoCE","InputTailRoCE","ReturnUDMAFirst") and peer!=rank:
+            op="提交（完成确认延后）"
         args = {"peer_rank":peer,"transport":transport}
         if peer!=rank:args["qp"]=0 if local else 1
         return f"{phase} · {transport} · {op}", "等待对端" if stage!=gate else transport, args
+    if stage=="InputNetDrain":
+        host=group*2+sub-1
+        if not sub or not 0<=host<4 or host==rank//16:raise ValueError("Invalid RoCE drain lane")
+        return "输入 RoCE 队列最终回收","等待本地队列",{"peer_rank":16*host+rank%16,"qp":1,"transport":"RoCE"}
     if stage in ("InputCredit","ReturnCredit"):
         v=group*2+sub-1
         if sub==0 or not 0<=v<4:raise ValueError("Invalid credit lane")
@@ -51,7 +57,7 @@ def describe(stage, rank, lane, selective=False):
     return name,("计算" if stage in ("SwiGLUQuant","CombineQuant","CombineTail","FoldBF16") else "路由与搬运"),{}
 
 
-def write_trace(folder, names, stamps, clocks, *, bs, load, cycles_per_us, reference, release_skew):
+def write_trace(folder, names, stamps, clocks, *, bs, load, cycles_per_us, reference, release_skew, schedule=0):
     # stamps=[rank, lane, stage, begin/end/data bytes], clocks=[rank, offset/error/entered/released/matches_plain].
     n=len(clocks)
     if stamps.shape!=(n,84,len(names),3) or clocks.shape!=(n,5) or cycles_per_us<=0:
@@ -72,7 +78,9 @@ def write_trace(folder, names, stamps, clocks, *, bs, load, cycles_per_us, refer
     if not selective:skip.update(("InputMetaRoCE","WaitInputMetaRoCE","InputMetaUDMA","WaitInputMetaUDMA","InputGrant","InputPlan"))
     if not present("InputTailRoCE"):skip.update(("InputTailRoCE","WaitInputTailRoCE","InputTailUDMA","WaitInputTailUDMA","InputTailGrant"))
     if not selective:skip.add("InputCredit")
-    if not (direct or selective):skip.add("ReturnCredit")
+    if not (direct or selective) or schedule&1:skip.add("ReturnCredit")
+    if schedule&1:skip.add("WaitDispatchUDMA")
+    else:skip.add("InputNetDrain")
     # Empty experts / empty early or late subsets need not publish a tile.
     skip.update(("FirstEarlySeal","FirstLateSeal","FC1FirstTile"))
     skip.add("GatherRows" if streaming else "InputStream")
@@ -92,7 +100,7 @@ def write_trace(folder, names, stamps, clocks, *, bs, load, cycles_per_us, refer
             meta("thread_sort_index",pid,tid,sort_index=lane)
             for i in np.flatnonzero(valid[rank,lane]):
                 start,end,data_bytes=map(int,stamps[rank,lane,i]); stage=names[i]
-                label,category,extra=describe(stage,rank,lane,selective)
+                label,category,extra=describe(stage,rank,lane,selective,schedule)
                 if stage in GATEWAYS or stage in INPUT_NET or stage=="ReturnUDMAFirst":
                     if data_bytes<0 or (not (direct or selective) and data_bytes==0):raise ValueError(f"Missing gateway byte count: rank {rank}, lane {lane}, {stage}")
                     extra["data_bytes"]=data_bytes  # sum of actual transfer descriptors; excludes commit
@@ -103,7 +111,7 @@ def write_trace(folder, names, stamps, clocks, *, bs, load, cycles_per_us, refer
         lo=int(stamps[rank,:,:,0][valid[rank]].min()); hi=int(stamps[rank,:,:,1].max())
         spans.append(hi-lo)
     slow=int(np.argmax(spans))
-    info=dict(ep=n,bs=bs,load=load,unit="us",cycles_per_us=cycles_per_us,reference_cycle=str(reference),
+    info=dict(ep=n,bs=bs,load=load,schedule=schedule,unit="us",cycles_per_us=cycles_per_us,reference_cycle=str(reference),
               release_skew_us=release_skew/cycles_per_us,overview_rank=slow,
               clocks=[dict(rank=r,offset_cycles=o,error_bound_cycles=b,entered_cycle=str(a),
                            released_cycle=str(z),matches_plain=bool(m)) for r,(o,b,a,z,m) in enumerate(clocks.tolist())])
