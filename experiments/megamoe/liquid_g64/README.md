@@ -2,6 +2,8 @@
 
 目标为四机 950UBX，每机 16 个连续 rank。EP64 在同一静态融合核内使用机内 UDMA 和同号卡间 HNS_1825 RoCE；EP16 冒烟走 HCCL UBMEM。每个 rank 处理 BS 个 token，TopK=8、H=4096、I=1536。EP64 有 640 个逻辑专家（ID 0～639）、704 个物理槽。每个 token 的 8 个逻辑专家各执行一次，沿用原 TopK 位置及权重。卡内按实际执行槽顺序以 FP32 加权预归并，发送 INT8 和 perToken FP32 scale，源卡按执行 rank 升序还原并归并为 BF16。
 
+**Pack42 优化 A/B。** [生产候选、使用条件、四机一键对照与验证范围](PACK42_EP64.md)。默认路径不变，四机全开可用 `bash run_pack42_ab.sh all <新结果根目录>`。
+
 **副本放置。** 每卡的槽 0～9 是本卡的原件；槽 10 从同机相邻卡（`rank ^ 1`）复制其槽 0，包括 FC1/FC2 的 W4 权重、G64 scale/bias、通道 scale 和 FC2 Smooth。FC1 Smooth 仍全专家共享。副本只在源卡本地命中时替代原件：例如逻辑专家 10 的原件是 rank 1 的槽 0，rank 0 的 token 命中它时只执行 rank 0 的槽 10，其他来源只执行原件。外部路由文件始终填逻辑 ID；逻辑到物理槽的选择在融合核 Dispatch 内完成。
 
 | 每卡 BS | 4 | 10 | 60 | 448 | 512 |

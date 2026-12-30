@@ -83,7 +83,7 @@ def input_counts(ids,mode):
                 if source!=g:
                     wire_rows=bs if mode==1 else n
                     out[net,source,g]=(n,wire_rows,wire_rows*4096,int(wire_rows>0),0,4)
-                    out["InputMetaRoCE",source,g]=(bs,bs,bs*68,1,0,4)
+                    out["InputMetaRoCE",source,g]=(bs,bs,bs*68,1,0,8) # receive credit + metadata commit
             for r in range(16*host,16*host+16):
                 selected=(dst==r).any(2)&mask
                 for lane in range(16):
@@ -143,9 +143,11 @@ def rank_trace(rank,events,bs,links,hosts,direct=None,inputs=None):
             gets=0;flags=32 if a["transport"]=="UDMA" else 4
         if direct is not None and stage=="ReturnUDMA":
             slots=live;predicted=live*4160;requests=int(direct[rank,peer])
+        reuse=by_stage.get(("InputCredit" if stage=="InputMetaRoCE" else "ReturnCredit",peer)) if stage in ("InputMetaRoCE","ReturnRoCE") else None
+        if stage=="ReturnRoCE" and reuse:flags+=4
         transfers.append({"发送rank":rank,"对端rank":peer,"阶段":stage,"传输":a["transport"],"QP":a["qp"],
             "发起及quiet核组":a["group"],"AIV":a["engine"],"数据PUT数":requests,"数据GET数":gets,"数据请求B(设备)":size,
-            "前半UDMA字节":early_bytes,"前半UDMA提交至quiet_us":early_us,
+            "对端缓冲复用交接us":reuse["dur"] if reuse else 0,"前半UDMA字节":early_bytes,"前半UDMA提交至quiet_us":early_us,
             "提交标志B(协议)":flags,"数据请求B(推导)":predicted,
             "有效行(路由)":live,"发送行槽(协议)":slots,
             "发送及quiet耗时us":dur,"等对端提交us":by_stage[("Wait"+stage,peer)]["dur"],
@@ -155,7 +157,11 @@ def rank_trace(rank,events,bs,links,hosts,direct=None,inputs=None):
     overlap=max(0.,min(c,n,c+n-length(cube+net)))
     first=min(e["ts"] for e in events);last=max(e["ts"]+e["dur"] for e in events)
     def overlap_us(a,b):return max(0.,length(a)+length(b)-length(a+b))
-    return stages,transfers,{"后半FC2与前半Combine交集us":overlap_us(cube_tail,first_combine),
+    first_tiles=[e for e in events if e["args"]["stage"]=="FC1FirstTile"]
+    first_issue=min((e["ts"] for e in first_tiles),default=None)
+    return stages,transfers,{"首个已就绪FC1块开始us":first_issue,
+        "已就绪首块与通信交集us":overlap_us([(e["ts"],e["ts"]+e["dur"]) for e in first_tiles],net),
+        "后半FC2与前半Combine交集us":overlap_us(cube_tail,first_combine),
         "前半UDMA与后半Combine交集us":overlap_us(early_net,tail_combine),"打点首入us":first,"打点末出us":last,"打点跨度us":last-first,
         "AIC投影区间us":c,"通信区间us":n,"投影通信重叠us":overlap,"未被投影覆盖通信us":n-overlap,
         "等对端并集us":length(peer_wait),"混合核屏障并集us":length(barrier)}

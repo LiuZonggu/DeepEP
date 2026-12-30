@@ -22,7 +22,7 @@ int main(){
         assert(work.needs+P*work.tileStride*4<=work.ready && work.ready+P*work.tileStride*4<=work.scratch);
         assert(g.finalPacket(2,2)==g.returns+2*g.packedStride);
         assert(g.finalPacket(0,2)==g.hostReturns && g.finalPacket(3,2)+g.packedStride<=g.returns);
-        assert(g.tx+4*uint64_t(bs)*H<=g.bytes && g.control+12*16*512<=g.publish);
+        assert(g.tx+4*uint64_t(bs)*H<=g.bytes && g.control+14*16*512<=g.publish);
         GatewayLayout l({64,0,bs,512,28});
         Memory memory;
         auto mark=[&](unsigned r,uint64_t at,unsigned size,unsigned tag){

@@ -135,6 +135,8 @@ def run(args):
         if rank==0:
             manifest=dict(nodes=[n for n in nodes if n],bs=args.bs,loads=args.loads,ep=w,direct_return=plan.direct_return,input_mode=plan.input_mode,
                 H=H,I=I,topk=8,cores=plan.cores,accuracy_only=args.accuracy_only,pmu_requested=args.pmu,
+                ab=args.ab,settings={key:os.environ.get(key,"0") for key in
+                    ("G64_WEIGHT_FRAME","G64_SPLIT_DECODE","G64_RETURN_OVERLAP")},
                 calls_per_replay=6,retained_calls=[4,5,6],routes=str(args.routes) if args.routes else "synthetic:20261229")
             (out/"run_manifest.json").write_text(json.dumps(manifest,indent=2))
     if rank==0:print("Peer windows ready",flush=True)
@@ -211,13 +213,21 @@ def run(args):
                 result["native_calls"],row=write_case(case,result)
                 if args.pmu:result["pmu_requested"]=args.pmu
                 result["gateway_bytes_match"]=row["请求字节吻合"]
+                result['passed'] &= result["gateway_bytes_match"]
                 overview.append(row);write_table(out/"optimization.csv",overview)
             results.append(result)
             if not rank:
                 (out/'results.json').write_text(json.dumps(results,indent=2,allow_nan=False))
                 print({k:v for k,v in result.items() if k not in ('ranks','routing','native_calls')},flush=True)
     plan.close()
-    return all(r['passed'] for r in results)
+    def accept(r):
+        if not args.ab:return r["passed"]
+        return (r["accuracy"] and r["routing_matches_device"] and
+                (r["load"]!="p99" or not r["routing"]["outside_bounds"]) and
+                r.get("trace_matches_plain",True) and r.get("gateway_bytes_match",True))
+    flags=[all(map(accept,results))]
+    dist.broadcast_object_list(flags,src=0)
+    return flags[0]
 
 
 if __name__=='__main__':
@@ -225,6 +235,7 @@ if __name__=='__main__':
     p.add_argument('--library',type=Path,required=True);p.add_argument('--out',type=Path,required=True)
     p.add_argument('--bs',type=int,nargs='+',choices=TARGET,default=list(TARGET))
     p.add_argument('--loads',nargs='+',choices=['balanced','p99'],default=['balanced','p99'])
+    p.add_argument("--ab",action="store_true",help="Keep target misses in results, but only fail the A/B process for correctness, protocol, or execution errors")
     p.add_argument('--routes',type=Path);p.add_argument('--accuracy-only',action='store_true')
     p.add_argument('--pmu',choices=['PipeUtilization','Memory','L2Cache'],help="One native PMU group on EP64 diagnostic replay only")
     a=p.parse_args()

@@ -61,7 +61,7 @@ struct GatewayLayout {
     G64_HD explicit GatewayLayout(Shape c){
         inputStride=align(packet(c.bs)); returnStride=align(c.bs*(H+64));
         header=align((c.bs+1)*4);packedStride=align(header+K*c.bs*(H+64));
-        flags=512;control=flags+4*16*512;publish=control+12*16*512;hostInputs=publish+inputStride;
+        flags=512;control=flags+4*16*512;publish=control+14*16*512;hostInputs=publish+inputStride;
         inputs=hostInputs+4*inputStride;send=inputs+64*inputStride;
         hostReturns=send+64*returnStride;returns=hostReturns+64*returnStride;
         tx=returns+4*packedStride;bytes=tx+4*uint64_t(c.bs)*H;

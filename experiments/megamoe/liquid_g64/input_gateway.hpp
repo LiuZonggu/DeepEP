@@ -51,7 +51,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void tileNeeds(__gm__ uint32_t* pa
 struct InputGateway : Gateway {
     GM_ADDR tmp;
     Layout work;
-    enum Control : unsigned { MetaNet,MetaLocal,Net0,Net1,Offer0,Offer1,Ack0,Ack1,NetDone0,NetDone1,Got0,Got1 };
+    enum Control : unsigned { MetaNet,MetaLocal,Net0,Net1,Offer0,Offer1,Ack0,Ack1,NetDone0,NetDone1,Got0,Got1,ReturnCredit,InputCredit };
     __aicore__ __gm__ uint32_t* order(unsigned s) const {
         return (__gm__ uint32_t*)(tmp+work.inputMap)+s*c.bs;
     }
@@ -79,6 +79,19 @@ struct InputGateway : Gateway {
             aclshmemx_roce_qp_put_nbi<uint8_t>(to,base,ub,4,peer,1,7);
             aclshmemx_roce_qp_quiet<uint8_t>(peer,1,ub,7);
         }
+    }
+    // In replay the previous consumer may still be reading these same symmetric addresses.
+    // Do not touch incoming storage until that receiver has explicitly entered this generation.
+    template<bool Traced>
+    __aicore__ void credit(bool returns,unsigned epoch,const StageTrace<Traced>& tr) const {
+        if(v>=4)return;
+        const unsigned me=c.rank/16,peer=l.peer(0,c.rank,v);
+        if(peer==c.rank)return;
+        Stage s=returns?Stage::ReturnCredit:Stage::InputCredit;
+        tr.begin(s);
+        unsigned tag=returns?ReturnCredit:InputCredit;
+        flag(false,tag,me,peer);wait(tag,v,epoch);
+        tr.end(s);
     }
     __aicore__ uint64_t input(unsigned source) const {
         if(source==c.rank)return l.publish;

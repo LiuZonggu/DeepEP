@@ -39,6 +39,11 @@ def describe(stage, rank, lane, selective=False):
         args = {"peer_rank":peer,"transport":transport}
         if peer!=rank:args["qp"]=0 if local else 1
         return f"{phase} · {transport} · {op}", "等待对端" if stage!=gate else transport, args
+    if stage in ("InputCredit","ReturnCredit"):
+        v=group*2+sub-1
+        if sub==0 or not 0<=v<4:raise ValueError("Invalid credit lane")
+        return ("等待对端允许复用输入缓冲" if stage=="InputCredit" else "等待对端允许复用输出缓冲"),"等待对端",{
+            "peer_rank":v*16+rank%16,"transport":"RoCE","qp":1}
     name=LABELS[stage]
     if stage in ("RoutedFC1","FC2","FC2Tail"):
         return name+(" · Cube" if sub==0 else " · W4 解码 / 供数"),"计算",{}
@@ -66,6 +71,8 @@ def write_trace(folder, names, stamps, clocks, *, bs, load, cycles_per_us, refer
     selective=present("InputMetaRoCE")
     if not selective:skip.update(("InputMetaRoCE","WaitInputMetaRoCE","InputMetaUDMA","WaitInputMetaUDMA","InputGrant","InputPlan"))
     if not present("InputTailRoCE"):skip.update(("InputTailRoCE","WaitInputTailRoCE","InputTailUDMA","WaitInputTailUDMA","InputTailGrant"))
+    if not selective:skip.add("InputCredit")
+    if not (direct or selective):skip.add("ReturnCredit")
     # Empty experts / empty early or late subsets need not publish a tile.
     skip.update(("FirstEarlySeal","FirstLateSeal","FC1FirstTile"))
     skip.add("GatherRows" if streaming else "InputStream")

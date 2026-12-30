@@ -62,12 +62,11 @@ int main(){
             mask|=1U<<(id[k]/11%16);early|=id[k]%11==0;
         }
         bool owned=mask&2;
-        order[t]=(!mask?0U:(early?head++:tail++)|(1U<<18)|(early?(1U<<16):0)|(owned?(1U<<17):0));
+        order[t]=mask?((early?head++:tail++)|(1U<<18)|(early?(1U<<16):0)|(owned?(1U<<17):0)):tail;
         dir[t]=(host<<16)|mask;
         map[2*t]=owned?4096+mine*4160:~0U;
         map[2*t+1]=owned?8192+(host+(mask&1))*4160:~0U;
         mine+=owned;host+=__builtin_popcount(mask);
-        if(!mask)order[t]=tail; // unused map position is the preceding late prefix
     }
     dir[bs]=host;
     for(U r=0;r<256;++r){U t=r%2?1:0;rows[2*r]=t*8;need|=1U<<(t?16:0);}
@@ -91,8 +90,6 @@ int main(){
         }
         return true;
     };
-    for(unsigned t=0;t<8;++t){U observed[1];CHECK_OK(aclrtMemcpy(observed,4,p[3]+t*4,4,ACL_MEMCPY_DEVICE_TO_HOST));
-        if(observed[0]!=order[t])std::fprintf(stderr,"token %u: got %08x expected %08x\\n",t,observed[0],order[t]);}
     pass=check(1,ref);pass&=check(3,order);pass&=check(4,counts);pass&=check(5,map);pass&=check(6,dir);pass&=check(8,needs);
     for(auto* x:p)CHECK_OK(aclrtFree(x));
     CHECK_OK(aclrtDestroyStream(st));CHECK_OK(aclrtResetDevice(0));CHECK_OK(aclFinalize());

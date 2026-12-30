@@ -456,7 +456,10 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
     if(v<c.bs || v<3)trace.end(Stage::Publish);
     if constexpr(Network){
         SyncAll<true>();epoch=ReadGmBypassDCache((__gm__ uint32_t*)wire);
-        if(c.inputMode)input.metadata(epoch,trace);
+        if(c.inputMode){
+            input.credit(false,epoch,trace);
+            input.metadata(epoch,trace);
+        }
         else{gw.exchange(0,epoch,trace);gw.exchange(1,epoch,trace);}
         trace.begin(Stage::ReadMetadata);
         for(unsigned p=v;p<c.world;p+=workers){
@@ -566,6 +569,7 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
             }
             trace.end(Stage::PackReturn);
         }
+        if(c.directReturn || c.inputMode)input.credit(true,epoch,trace);
         gw.exchange(3,epoch,trace);
     }else rankBarrier(peers,c,v);
     trace.begin(Stage::FoldBF16);
