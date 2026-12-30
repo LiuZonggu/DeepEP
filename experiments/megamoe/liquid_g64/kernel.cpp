@@ -618,7 +618,7 @@ static void g64_launch_chunks(void* stream,uint8_t** p,G64::Shape c,uint8_t* sta
 }
 template<bool Network,bool Trace>
 static void g64_launch(void* stream,uint8_t** p,G64::Shape c,uint8_t* stamps){
-    unsigned chunks=c.chunks?c.chunks:(c.bs<=10?1U:32U);
+    unsigned chunks=c.chunks?c.chunks:(c.bs<=10?8U:32U);
 #ifdef G64_RETURN_OVERLAP
     if(c.bs>=448 && (c.world*c.bs)%32==0 && chunks==32){
         g64_launch_chunks<Network,Trace,32,true>(stream,p,c,stamps);return;

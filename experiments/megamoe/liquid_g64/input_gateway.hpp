@@ -464,7 +464,7 @@ struct InputGateway : Gateway {
         GM_ADDR sc;
         gatherSource(r,src,sc);
         AscendC::GlobalTensor<uint8_t> g; g.SetGlobalBuffer(src);
-        AscendC::LocalTensor<uint8_t> ub(AscendC::TPosition::VECCALC,bank*H,H);
+        AscendC::LocalTensor<uint8_t> ub(AscendC::TPosition::VECCALC,16384U+bank*H,H);
         AscendC::DataCopyExtParams p{1,H,0,0,0};
         AscendC::DataCopyPad(ub,g,p,AscendC::DataCopyPadExtParams<uint8_t>{false,0,0,0});
         AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(bank);
@@ -472,7 +472,7 @@ struct InputGateway : Gateway {
     }
     __aicore__ void storeGatherRow(unsigned r,unsigned bank) const {
         AscendC::GlobalTensor<uint8_t> g; g.SetGlobalBuffer(tmp+work.a1+uint64_t(r)*H);
-        AscendC::LocalTensor<uint8_t> ub(AscendC::TPosition::VECCALC,bank*H,H);
+        AscendC::LocalTensor<uint8_t> ub(AscendC::TPosition::VECCALC,16384U+bank*H,H);
         AscendC::DataCopyExtParams p{1,H,0,0,0};
         AscendC::DataCopyPad(g,ub,p);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(bank);
