@@ -163,3 +163,9 @@ OMP_NUM_THREADS=1 python3.11 "$D/replay_early_dispatch.py" --library "$OUT/build
 按进程 PID 匹配各节点的 device 日志与 debug plog，再用 IDEDD 修正 PC 对照本次设备 ELF。64 卡全部报 `AIX_S_ERROR(4)`；167 条非零 AIV 错误均为 286，PC `0x11ae4` 是元数据接收通知的超时 `TRAP`。本轮错误码 334、95 均为零。另有 27 条 AIV 记录在同一等待循环，3,390 条在元数据跨核屏障，1,792 条 AIC 记录在混合核屏障。跨机和机内两轮共用超时指令；rank 2、3、7、41、59 在该循环各有 13～15 条 AIV 记录，超过每卡三个跨机对端，证明至少这五卡已进入机内轮。
 
 跨机发送与目录计算的 UB 所有者不同。延迟打包的 `copyBytes` 使用本核 UB 的前 4 KiB；HNS_1825 SDK 使用偏移 1,024 处的 64 B 构造第一条元数据 WRITE 描述符。生产路径现在给实际做过本批搬运的三个跨机发送核增加 MTE2→S 交接，再构造描述符。超时路径输出 `G64_META_TIMEOUT rank=… lane=… peer=… qp=… expected=… observed=…`，QP1 是跨机 RoCE，QP0 是机内 UDMA。远端通知和四机端到端精度、时延仍以新版四机实测为准。
+
+独立描述符回归复用 HNS_1825 SDK 的 64 B WQE 编码和写出代码，将元数据和 epoch 两条 WQE 捕获在本地 GM 中。三条非自拷链路合计比较 384 B。CANN 9.2.T101 的 dav_3510 指令模型上，BS448、BS512 原顺序各有 192 B 差异；生产 MTE2→S 交接与独立 UB 对照两档均为零差异。此回归覆盖本卡的描述符构造。复测命令：
+
+```bash
+bash experiments/megamoe/liquid_g64/verify_pack42_sim.sh "$OUT" --metadata-wqe
+```

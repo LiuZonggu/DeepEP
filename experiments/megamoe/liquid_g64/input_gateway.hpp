@@ -124,11 +124,7 @@ struct InputGateway : Gateway {
         if(source%16==c.rank%16)return l.hostInputs+(source/16)*l.inputStride;
         return l.inputs+l.sourceSlot(source)*l.inputStride;
     }
-    template<bool Traced>
-    __aicore__ void metadata(unsigned epoch,const StageTrace<Traced>& tr) const {
-        // The same lane grants credit and submits metadata on its own QP. Other
-        // lanes need not finish their credit exchange before this one can send.
-        if(!(c.schedule&FlowNet)){PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();SyncAll<true>();}
+    __aicore__ void acquireMetadataScratch() const {
         // copyBytes leaves the last activation in flight on MTE2/MTE3. The
         // first HNS metadata WQE is built by scalar stores at UB offset 1024,
         // inside that 4 KiB copy. Acquire the staging area on its three owners.
@@ -137,6 +133,13 @@ struct InputGateway : Gateway {
             SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
             WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
         }
+    }
+    template<bool Traced>
+    __aicore__ void metadata(unsigned epoch,const StageTrace<Traced>& tr) const {
+        // The same lane grants credit and submits metadata on its own QP. Other
+        // lanes need not finish their credit exchange before this one can send.
+        if(!(c.schedule&FlowNet)){PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();SyncAll<true>();}
+        acquireMetadataScratch();
         for(unsigned step=0;step<2;++step){
             const bool local=step!=0;const unsigned me=local?c.rank%16:c.rank/16;
             const unsigned tag=local?MetaLocal:MetaNet;
