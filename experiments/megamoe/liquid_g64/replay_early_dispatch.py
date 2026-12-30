@@ -93,6 +93,8 @@ def replay(library, device, ranks=None):
                 published.fill_(POISON_BYTE)
                 outgoing.fill_(POISON_BYTE)
                 directory.fill_(POISON_BYTE)
+                # Flush torch_npu's task queue before the raw ACL stream launch.
+                torch.npu.synchronize()
                 launch(stream, wire.data_ptr(), scratch.data_ptr(), logical.data_ptr(), x.data_ptr(),
                        scales_dev.data_ptr(), probs_dev.data_ptr(), shape(bs, rank))
                 torch.npu.synchronize()

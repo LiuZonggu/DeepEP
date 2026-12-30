@@ -68,8 +68,18 @@ struct InputGateway : Gateway {
     __aicore__ GM_ADDR ctl(unsigned tag,unsigned lane) const {return base+l.control+(tag*16+lane)*512;}
     __aicore__ void wait(unsigned tag,unsigned lane,unsigned epoch) const {
         const auto start=GetSystemCycle();
-        while(ReadGmBypassDCache((__gm__ uint32_t*)ctl(tag,lane))!=epoch)
-            if(GetSystemCycle()-start>60000000000ULL)trap();
+        auto* flag=(__gm__ uint32_t*)ctl(tag,lane);
+        while(ReadGmBypassDCache(flag)!=epoch){
+            if(GetSystemCycle()-start>60000000000ULL){
+                if(tag==MetaNet || tag==MetaLocal){
+                    const bool local=tag==MetaLocal;
+                    const unsigned peer=l.peer(local?1:0,c.rank,lane);
+                    AscendC::printf("G64_META_TIMEOUT rank=%u lane=%u peer=%u qp=%u expected=%u observed=%u\n",
+                        c.rank,v,peer,local?0U:1U,epoch,ReadGmBypassDCache(flag));
+                }
+                trap();
+            }
+        }
         DataSyncBarrier<MemDsbT::DDR>();
     }
     __aicore__ void mark(unsigned tag,unsigned lane,unsigned epoch) const {
@@ -119,6 +129,14 @@ struct InputGateway : Gateway {
         // The same lane grants credit and submits metadata on its own QP. Other
         // lanes need not finish their credit exchange before this one can send.
         if(!(c.schedule&FlowNet)){PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();SyncAll<true>();}
+        // copyBytes leaves the last activation in flight on MTE2/MTE3. The
+        // first HNS metadata WQE is built by scalar stores at UB offset 1024,
+        // inside that 4 KiB copy. Acquire the staging area on its three owners.
+        if((c.schedule&(FlowNet|DeferredPut))==(FlowNet|DeferredPut) &&
+           v<4 && v!=c.rank/16 && v<c.bs){
+            SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+        }
         for(unsigned step=0;step<2;++step){
             const bool local=step!=0;const unsigned me=local?c.rank%16:c.rank/16;
             const unsigned tag=local?MetaLocal:MetaNet;
