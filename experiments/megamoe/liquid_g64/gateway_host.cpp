@@ -13,7 +13,8 @@ extern "C" int g64_gateway_create(G64::Shape c,aclshmemx_uniqueid_t* uid,uint64_
     G64::GatewayLayout l(c);
     aclshmemx_init_attr_t a{};
     const uint64_t total=l.bytes+64*512+512;
-    CHECK(aclshmemx_set_attr_uniqueid_args(c.rank,c.world,total+(2ULL<<20),uid,&a));
+    constexpr uint64_t granule=2ULL<<20;
+    CHECK(aclshmemx_set_attr_uniqueid_args(c.rank,c.world,(total+2*granule-1)&~(granule-1),uid,&a));
     a.option_attr.data_op_engine_type=static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE|ACLSHMEM_DATA_OP_UDMA|ACLSHMEM_DATA_OP_ROCE);
     a.runtime_config.udma_shared_jetty=ACLSHMEM_CONFIG_DISABLED;
     CHECK(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE,2));

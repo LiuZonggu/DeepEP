@@ -22,6 +22,7 @@ __aicore__ inline void copyBytes(GM_ADDR to, GM_ADDR from, uint32_t n) {
 #endif
 } // namespace G64
 #include "gateway.hpp"
+#include "input_gateway.hpp"
 namespace G64 {
 #ifdef __DAV_C310_VEC__
 __aicore__ inline void rankBarrier(__gm__ uint64_t* peers, Shape c, unsigned v) {
@@ -417,6 +418,7 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
     unsigned v=GetBlockIdx(),workers=2*c.cores;
     auto* wire=Network?peersAddr:(GM_ADDR)peers[c.rank]; unsigned bytes=c.bs*K*4;
     Gateway gw{wire,GatewayLayout(c),c,v};
+    InputGateway input{gw,tmp,l};
     if constexpr(Network){
         if(!v)WriteGmBypassDCache((__gm__ uint32_t*)wire,ReadGmBypassDCache((__gm__ uint32_t*)wire)+1U);
     }
@@ -451,10 +453,11 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
     if(v<c.bs || v<3)trace.end(Stage::Publish);
     if constexpr(Network){
         SyncAll<true>();epoch=ReadGmBypassDCache((__gm__ uint32_t*)wire);
-        gw.exchange(0,epoch,trace);gw.exchange(1,epoch,trace);
+        if(c.inputMode)input.metadata(epoch,trace);
+        else{gw.exchange(0,epoch,trace);gw.exchange(1,epoch,trace);}
         trace.begin(Stage::ReadMetadata);
         for(unsigned p=v;p<c.world;p+=workers){
-            auto* meta=wire+gw.l.inputs+gw.l.sourceSlot(p)*gw.l.inputStride+c.bs*(H+4);
+            auto* meta=wire+(c.inputMode?input.input(p):gw.l.inputs+gw.l.sourceSlot(p)*gw.l.inputStride)+c.bs*(H+4);
             copyBytes(tmp+p*bytes,meta,bytes);copyBytes(tmp+(c.world+p)*bytes,meta+bytes,bytes);
         }
         trace.end(Stage::ReadMetadata);
@@ -470,6 +473,13 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
     if(!v)Simt::VF_CALL<prefix<Chunks>>(Simt::Dim3{T},bins,starts);
     SyncAll<true>(); Simt::VF_CALL<route<Chunks,true>>(Simt::Dim3{T},(__gm__ int32_t*)tmp,bins,pairs,inv,(__gm__ uint32_t*)(tmp+l.staged),starts,c,v);
     SyncAll<true>();trace.end(Stage::BuildRoutes);
+    if constexpr(Network)if(c.inputMode){
+        trace.begin(Stage::InputPlan);input.plan();trace.end(Stage::InputPlan);
+        for(unsigned wave=0;wave<(c.inputMode>=3?2U:1U);++wave){
+            if(v<16)input.payload(wave,epoch,trace);
+            PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();SyncAll<true>();
+        }
+    }
     if constexpr(Network)if(c.directReturn){
         trace.begin(Stage::DirectDirectory);
         for(unsigned s=v;s<c.world;s+=workers){
@@ -485,6 +495,7 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
     unsigned nr=ReadGmBypassDCache(starts+P);
     for(unsigned r=v;r<nr;r+=workers){unsigned tok=ReadGmBypassDCache(pairs+2*r)/K;
         if constexpr(Network){
+            if(c.inputMode){input.gather(r);continue;}
             const unsigned p=tok/c.bs,t=tok%c.bs;
             auto* pkt=wire+gw.l.inputs+gw.l.sourceSlot(p)*gw.l.inputStride;
             copyBytes(tmp+l.a1+uint64_t(r)*H,pkt+t*H,H);

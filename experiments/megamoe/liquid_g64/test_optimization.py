@@ -84,6 +84,20 @@ class Optimization(unittest.TestCase):
         self.assertEqual((len(tr),tr[0]["数据请求B(设备)"],tr[0]["数据请求B(推导)"],tr[0]["数据PUT数"]),(1,byte_count,byte_count,4))
         self.assertEqual((tr[0]["发送及quiet耗时us"],tr[0]["等对端提交us"]),(13,5))
 
+    def test_input_protocol_deduplicates_and_distinguishes_pull_from_push(self):
+        from optimization import input_counts
+        ids=np.tile(np.array([161,162,163,164,165,166,167,168],np.int32),(64,4,1))
+        ids[0,1]=[170,171,172,173,174,175,176,177]
+        ids[0,2]=[200,201,202,203,204,205,206,207]
+        # Source 0's first-priority rows to host 1 are t1(slot0 rank17) and t2(slot0 rank20).
+        a=input_counts(ids,3)
+        self.assertEqual(a["DispatchRoCE",0,16],(2,2,8192,1,0,4))
+        self.assertEqual(a["InputTailRoCE",0,16],(2,2,8192,1,0,4))
+        self.assertEqual(a["InputMetaUDMA",16,17],(16,16,1088,4,0,32))
+        self.assertEqual(a["DispatchUDMA",17,16],(1,1,4096,0,1,64))
+        self.assertEqual(a["DispatchRoCE",0,32],(0,0,0,0,0,4))
+        self.assertEqual(input_counts(ids,1)["DispatchRoCE",0,32],(0,4,16384,1,0,4))
+
     def test_one_case_tables_and_independent_replays(self):
         bs=4
         with tempfile.TemporaryDirectory() as d:

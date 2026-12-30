@@ -8,8 +8,10 @@ import numpy as np
 # Gateway fields: dispatch/return, and the actual transport used by the owning AIV.
 GATEWAYS = {"DispatchRoCE": ("Dispatch", False), "DispatchUDMA": ("Dispatch", True),
             "ReturnUDMA": ("Combine", True), "ReturnRoCE": ("Combine", False)}
+INPUT_NET={"InputMetaRoCE":("输入元数据",False),"InputMetaUDMA":("输入元数据",True),
+           "InputTailRoCE":("后段输入",False),"InputTailUDMA":("后段输入",True)}
 WAVE_STAGES={"ReturnUDMAFirst","FC2Tail","WaitFC2Tail","CombineTail"}
-LABELS = {"DirectDirectory":"有效回包目录与地址","FC2Tail":"后半批 FC2","WaitFC2Tail":"等待两波任务交接","CombineTail":"后半批卡内加权 + INT8 量化","Publish":"Dispatch 输入打包", "ReadMetadata":"读取路由元数据",
+LABELS = {"InputPlan":"输入分桶和紧凑打包","InputGrant":"发布并等待首段读授权","InputTailGrant":"发布并等待后段读授权","DirectDirectory":"有效回包目录与地址","FC2Tail":"后半批 FC2","WaitFC2Tail":"等待两波任务交接","CombineTail":"后半批卡内加权 + INT8 量化","Publish":"Dispatch 输入打包", "ReadMetadata":"读取路由元数据",
           "BuildRoutes":"路由计数 / 前缀和 / 建表", "GatherRows":"收集专家输入行", "RoutedFC1":"路由专家 FC1",
           "SwiGLUQuant":"SwiGLU + INT8 量化", "FC2":"FC2", "CombineQuant":"卡内加权 + INT8 量化",
           "ReturnDirectory":"回传目录", "PackReturn":"回传行打包", "FoldBF16":"按执行 rank 归并 → BF16",
@@ -19,11 +21,12 @@ COLORS = {"计算":"#126c87", "路由与搬运":"#778596", "RoCE":"#db7720", "UD
           "本卡复制":"#8d76ac", "等待对端":"#c35668", "核间屏障":"#bac3c9"}
 
 
-def describe(stage, rank, lane):
+def describe(stage, rank, lane, selective=False):
     group, sub = divmod(lane, 3)
     gate = stage.removeprefix("Wait")
-    if gate in GATEWAYS or gate=="ReturnUDMAFirst":
-        phase,local = ("Combine 前半",True) if gate=="ReturnUDMAFirst" else GATEWAYS[gate]
+    portals={**GATEWAYS,**INPUT_NET,"ReturnUDMAFirst":("Combine 前半",True)}
+    if gate in portals:
+        phase,local=portals[gate]
         v = group*2+sub-1
         if sub==0 or not 0<=v<(16 if local else 4):
             raise ValueError(f"{stage} on invalid lane {lane} at rank {rank}")
@@ -31,6 +34,7 @@ def describe(stage, rank, lane):
         transport = "本卡复制" if peer==rank else ("UDMA" if local else "RoCE")
         if stage!=gate and peer==rank:raise ValueError("Self copy cannot wait on a remote peer")
         op = "等对端提交" if stage!=gate else ("复制" if peer==rank else "发送及本地完成")
+        if selective and stage in ("DispatchUDMA","InputTailUDMA") and peer!=rank:op="按需 GET 及本地完成"
         args = {"peer_rank":peer,"transport":transport}
         if peer!=rank:args["qp"]=0 if local else 1
         return f"{phase} · {transport} · {op}", "等待对端" if stage!=gate else transport, args
@@ -54,6 +58,10 @@ def write_trace(folder, names, stamps, clocks, *, bs, load, cycles_per_us, refer
     wave=any(s in names and valid[:,:,names.index(s)].any() for s in WAVE_STAGES)
     direct="DirectDirectory" in names and valid[:,:,names.index("DirectDirectory")].any()
     skip=(set() if wave else WAVE_STAGES) | ({"PackReturn","ReturnDirectory"} if direct else {"DirectDirectory"})
+    def present(s):return s in names and valid[:,:,names.index(s)].any()
+    selective=present("InputMetaRoCE")
+    if not selective:skip.update(("InputMetaRoCE","WaitInputMetaRoCE","InputMetaUDMA","WaitInputMetaUDMA","InputGrant","InputPlan"))
+    if not present("InputTailRoCE"):skip.update(("InputTailRoCE","WaitInputTailRoCE","InputTailUDMA","WaitInputTailUDMA","InputTailGrant"))
     required=[i for i,s in enumerate(names) if s not in skip]
     if not valid[:,:,required].any(axis=1).all():raise ValueError("Missing device stage on a rank")
     events=[]; spans=[]
@@ -70,9 +78,9 @@ def write_trace(folder, names, stamps, clocks, *, bs, load, cycles_per_us, refer
             meta("thread_sort_index",pid,tid,sort_index=lane)
             for i in np.flatnonzero(valid[rank,lane]):
                 start,end,data_bytes=map(int,stamps[rank,lane,i]); stage=names[i]
-                label,category,extra=describe(stage,rank,lane)
-                if stage in GATEWAYS or stage=="ReturnUDMAFirst":
-                    if data_bytes<0 or (not direct and data_bytes==0):raise ValueError(f"Missing gateway byte count: rank {rank}, lane {lane}, {stage}")
+                label,category,extra=describe(stage,rank,lane,selective)
+                if stage in GATEWAYS or stage in INPUT_NET or stage=="ReturnUDMAFirst":
+                    if data_bytes<0 or (not (direct or selective) and data_bytes==0):raise ValueError(f"Missing gateway byte count: rank {rank}, lane {lane}, {stage}")
                     extra["data_bytes"]=data_bytes  # sum of actual transfer descriptors; excludes commit
                 events.append(dict(ph="X",pid=pid,tid=tid,name=label,cat=category,
                     ts=(start+offset-reference)/cycles_per_us,dur=(end-start)/cycles_per_us,

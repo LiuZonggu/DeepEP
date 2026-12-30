@@ -6,7 +6,7 @@ import json
 
 import numpy as np
 
-from pipeline_trace import GATEWAYS
+from pipeline_trace import GATEWAYS,INPUT_NET
 from routes import physical_ids, P
 
 
@@ -67,7 +67,42 @@ def direct_return_counts(ids):
     return counts
 
 
-def rank_trace(rank,events,bs,links,hosts,direct=None):
+def input_counts(ids,mode):
+    """Independent route oracle: issuing rank, physical peer and actual data PUT/GET direction."""
+    phy=physical_ids(ids);dst=phy//P;bs=ids.shape[1];out={}
+    for host in range(4):
+        group=dst//16==host
+        live=group.any(2)
+        early=((phy%P==0)&group).any(2) if mode>=3 else live
+        masks=[early,live&~early] if mode>=3 else [early]
+        for wave,mask in enumerate(masks):
+            net="InputTailRoCE" if wave else "DispatchRoCE"
+            local="InputTailUDMA" if wave else "DispatchUDMA"
+            for source in range(64):
+                g=16*host+source%16;n=int(mask[source].sum())
+                if source!=g:
+                    wire_rows=bs if mode==1 else n
+                    out[net,source,g]=(n,wire_rows,wire_rows*4096,int(wire_rows>0),0,4)
+                    out["InputMetaRoCE",source,g]=(bs,bs,bs*68,1,0,4)
+            for r in range(16*host,16*host+16):
+                selected=(dst==r).any(2)&mask
+                for lane in range(16):
+                    peer=16*host+lane
+                    if peer==r:continue
+                    rows=runs=0
+                    for source in range(lane,64,16):
+                        tokens=np.flatnonzero(selected[source])
+                        rows+=len(tokens)
+                        if len(tokens):
+                            # The local scatter writes original token positions. Consecutive
+                            # selected tokens in the same phase also lie consecutively in compact source.
+                            runs+=1+int(np.count_nonzero(np.diff(tokens)!=1))
+                    out[local,r,peer]=(rows,rows,rows*4096,0,runs,64) # grant + read-done
+                    out["InputMetaUDMA",r,peer]=(4*bs,4*bs,4*bs*68,4,0,32)
+    return out
+
+
+def rank_trace(rank,events,bs,links,hosts,direct=None,inputs=None):
     groups=defaultdict(list); by_stage={}
     cube=[]; net=[]; peer_wait=[]; barrier=[]; cube_tail=[]; early_net=[]; first_combine=[]; tail_combine=[]
     for e in events:
@@ -95,19 +130,23 @@ def rank_trace(rank,events,bs,links,hosts,direct=None):
             "最晚结束核组":slow["args"]["group"],"结束拖尾(max-p50)us":end-float(np.median(ends))})
     transfers=[]
     for (stage,peer),e in by_stage.items():
-        if stage not in GATEWAYS or stage=="ReturnUDMAFirst" or rank==peer:continue
+        if (stage not in GATEWAYS and stage not in INPUT_NET) or rank==peer:continue
         a=e["args"]; size=a["data_bytes"]; dur=e["dur"]
         early=by_stage.get(("ReturnUDMAFirst",peer)) if stage=="ReturnUDMA" else None
         early_bytes=early["args"]["data_bytes"] if early else 0
         early_us=early["dur"] if early else 0
         size+=early_bytes;dur+=early_us
-        live,slots,predicted,requests=link_load(stage,rank,peer,bs,links,hosts)
+        if inputs is not None and (stage,rank,peer) in inputs:
+            live,slots,predicted,requests,gets,flags=inputs[stage,rank,peer]
+        else:
+            live,slots,predicted,requests=link_load(stage,rank,peer,bs,links,hosts)
+            gets=0;flags=32 if a["transport"]=="UDMA" else 4
         if direct is not None and stage=="ReturnUDMA":
             slots=live;predicted=live*4160;requests=int(direct[rank,peer])
         transfers.append({"发送rank":rank,"对端rank":peer,"阶段":stage,"传输":a["transport"],"QP":a["qp"],
-            "发起及quiet核组":a["group"],"AIV":a["engine"],"数据PUT数":requests,"数据请求B(设备)":size,
+            "发起及quiet核组":a["group"],"AIV":a["engine"],"数据PUT数":requests,"数据GET数":gets,"数据请求B(设备)":size,
             "前半UDMA字节":early_bytes,"前半UDMA提交至quiet_us":early_us,
-            "提交标志B(协议)":32 if a["transport"]=="UDMA" else 4,"数据请求B(推导)":predicted,
+            "提交标志B(协议)":flags,"数据请求B(推导)":predicted,
             "有效行(路由)":live,"发送行槽(协议)":slots,
             "发送及quiet耗时us":dur,"等对端提交us":by_stage[("Wait"+stage,peer)]["dur"],
             "请求字节/提交及quiet GB/s":size/(1000*dur) if dur else None})
@@ -128,6 +167,8 @@ def write_case(folder,result):
     if ids.shape!=(64,bs,8) or hashlib.sha256(np.ascontiguousarray(ids,dtype="<i4").tobytes()).hexdigest()!=result["routing"]["route_sha256"]:
         raise ValueError("Saved logical routes do not match the measured case")
     links,hosts=traffic_counts(ids)
+    mode=result.get('input_mode',0)
+    inputs=input_counts(ids,mode) if mode else None
     direct=direct_return_counts(ids) if result.get("direct_return") else None
     doc=json.loads((folder/"pipeline.json").read_text())
     meta=doc["otherData"]; grouped=defaultdict(list)
@@ -143,8 +184,9 @@ def write_case(folder,result):
             "release_skew_us":details[0]["clock"][j][1]/meta["cycles_per_us"]} for j in range(6)]
     ranks=[]; stages=[]; transfers=[]
     for rank,p in enumerate(details):
-        st,tr,t=rank_trace(rank,grouped[rank],bs,links,hosts,direct)
-        if len(tr)!=36:raise ValueError(f"EP64 rank {rank}: expected 36 directed non-self gateway phases, got {len(tr)}")
+        st,tr,t=rank_trace(rank,grouped[rank],bs,links,hosts,direct,inputs)
+        expected=36+18*(int(mode>0)+int(mode>=3))
+        if len(tr)!=expected:raise ValueError(f"EP64 rank {rank}: expected {expected} non-self gateway phases, got {len(tr)}")
         stages.extend(st); transfers.extend(tr)
         rows=p["slot_rows"]; mtiles=sum((x+255)//256 for x in rows)
         ranks.append({"rank":rank,"节点":rank//16,"卡":rank%16,
