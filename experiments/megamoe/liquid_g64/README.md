@@ -10,6 +10,20 @@
 
 小 BS（4、10）用独立模板，按专家扫描并直接建立逆映射；BS60、448、512 按源 token 切成 32 片，一次统计并保留每条命中的原始位置。两种模板的 FC1/FC2 都只处理实际命中行，未命中的副本不参与计算。EP64 输入由同号卡跨机交换，再在机内分发；回传先汇集到同号网关，保留各专家 rank 的 INT8 数据和 FP32 scale，没有在网关提前做跨 rank 加法。机内回传先写固定槽，跨机回传按实际命中的目的 rank 去重，每个 token 附一项含行偏移和 rank 位图的目录，仅发送有效 INT8 行和 FP32 scale。最坏每台源网关每个 token 有 8 条返回行，未命中的主机只需目录。实际耗时须在四机实测。
 
+**大 BS 的卡内 Combine。** `BS > 10` 复用路由分桶的命中行和逆映射。每条本地命中参与选取写入者：同一 token 只由最早的本地 TopK 位置写一次包，多命中的 FP32 加权仍按物理专家槽升序。一个 AIV 的 256 个 SIMT 线程共同处理完整 H4096 行，再做整行峰值归约，使用原量化公式写 INT8 和 FP32 scale。小 BS 沿用原模板。此改动不改变跨机和机内的传输布局。
+
+四机对照 2026-12-29 的 BS448 基线时，保留原现场的 2 MiB 堆对齐和 SHMEM XML 补丁、SDK 和环境，只切换此分支的 Combine 实现。四台各自在原 `run_all.sh` 命令后使用新结果目录并追加 `--bs 448 --loads balanced p99`；默认路由与该现场包逐字节相同，仍应对比两次的 `route_sha256`。先要求 `different=0`、逐槽和报文字节匹配；看 `stages.csv` 的 CombineQuant、P99 热卡和对端等待，再比较正式第 4～6 次最大 rank 耗时。
+
+只需验证单卡阶段时，先 `npu-smi info` 选空闲卡；设 `D=/root/workspace/DeepEP-roce-support/experiments/megamoe/liquid_g64`，`OUT` 为新的绝对路径，`ROUTE` 指向现场的一份 `bs448-{balanced,p99}/routes.npy`，`DEVICE` 是空闲卡号。在与正式运行相同的 CANN/SHMEM 动态库环境中执行：
+
+```bash
+bash "$D/build.sh" "$OUT/build" --combine-replay
+python3.11 "$D/replay_combine.py" --library "$OUT/build/libliquid_g64.so" --routes "$ROUTE" \
+  --rank 1 --device "$DEVICE" --out "$OUT/run"
+```
+
+阶段回放使用真实路由、合成 FC2 数据，只对比旧/新本地回包（含原始 scale 字节、空槽、逆序八命中和空 rank）。原生 profiler 的一次同进程 A/B 用于初筛；这个耗时不含跨卡传输，不能替代四机验收。
+
 参考：[DeepGEMM low-latency 调度](https://github.com/deepseek-ai/DeepGEMM-Ascend/blob/fd5d22d/deep_gemm/include/deep_gemm/mega_moe.hpp)；[EP64 case4 网关协议](https://github.com/yunxing520/DeepEP/blob/3871871bb7bbe06fe6acdc88157c7981ce1eacab/experiments/megamoe/EP64_PIPELINE.md)。两者没有替代本用例的 G64 权重解码或黄金数值顺序。
 
 **运行。** 四台机器的 `test_megamoe` 容器使用相同提交、CANN、torch 和 torch_npu；每台 16 张卡，先运行 `npu-smi info` 检查空闲。使用 Python 3.11 和带 HNS_1825、直连 UDMA、固定设备元数据的 SHMEM SDK（默认复用已安装 DeepEP wheel 中的 SDK，也可指定相同版本的 `SHMEM_ROOT`）。SDK 以 HCCL 广播的唯一 ID 初始化。启动时检查四个不同 Linux 主机、每机连续 16 个 rank、15 个机内 UDMA 对端及 3 个跨机 RoCE 网关；检查失败即退出，不回退为跨机 UBMEM。构建时会离线验证五个 BS 的全部 64×64 对源卡和专家卡的分发、回传地址。启动前在四台设置相同的 `MASTER_ADDR`（第 0 台可达地址）、`MASTER_PORT`、`RUN_ID`（新的结果目录名），各台分别设置 `NODE_RANK=0/1/2/3`。然后各台同时执行同一条命令：

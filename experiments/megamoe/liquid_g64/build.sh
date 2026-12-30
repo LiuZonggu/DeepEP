@@ -17,7 +17,9 @@ if [[ -f "$sdk/deepep-sdk.json" ]]; then
     pi=$(python3.11 -c 'import json,sys;print(int(json.load(open(sys.argv[1]))["build"]["hns_1825_pi_on_chip"]))' "$sdk/deepep-sdk.json")
     shflags+=("-DACLSHMEMI_HNS_1825_PI_ON_CHIP=$pi")
 fi
-"$cc" "${flags[@]}" "${shflags[@]}" -c "$d/kernel.cpp" -o "$o/kernel.o"
+src="$d/kernel.cpp"
+if [[ ${2:-} == --combine-replay ]]; then src="$d/combine_replay.cpp"; fi
+"$cc" "${flags[@]}" "${shflags[@]}" -c "$src" -o "$o/kernel.o"
 "$cc" "${flags[@]}" "${shflags[@]}" -c "$d/acceptance_kernels.cpp" -o "$o/cache.o"
 g++ -std=c++17 -O2 -fPIC -I"$a/include" -c "$d/clock_mailbox.cpp" -o "$o/window.o"
 g++ -std=c++17 -O2 -fPIC -I"$a/include" -I"$sdk/include" -I"$sdk/src" -c "$d/gateway_host.cpp" -o "$o/gateway.o"

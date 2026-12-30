@@ -141,6 +141,12 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void activation(__gm__ int32_t* do
     Simt::ThreadFence();
 }
 template<bool Network>
+__simt_callee__ inline __gm__ int8_t* returnPacket(__gm__ uint64_t* peers,uint64_t returned,unsigned stride,Shape c,unsigned tok){
+    return Network?(__gm__ int8_t*)((GM_ADDR)peers+returned+
+            uint64_t((tok/c.bs%16)*4+tok/c.bs/16)*stride+(tok%c.bs)*(H+64)):
+            (__gm__ int8_t*)(peers[tok/c.bs]+returned+(uint64_t(c.rank)*c.capacity+tok%c.bs)*(H+64));
+}
+template<bool Network>
 __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void combine(__gm__ uint64_t* peers,__gm__ int32_t* ids,
     __gm__ float* weights,__gm__ uint32_t* inverse,__gm__ int32_t* dots,__gm__ float* xs,
     __gm__ float* channel,uint64_t returned,unsigned stride,Shape c,unsigned v){
@@ -153,9 +159,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void combine(__gm__ uint64_t* peer
             }
         }
         if(!n)continue;
-        auto* dst=Network?(__gm__ int8_t*)((GM_ADDR)peers+returned+
-            uint64_t((tok/c.bs%16)*4+tok/c.bs/16)*stride+(tok%c.bs)*(H+64)):
-            (__gm__ int8_t*)(peers[tok/c.bs]+returned+(uint64_t(c.rank)*c.capacity+tok%c.bs)*(H+64));
+        auto* dst=returnPacket<Network>(peers,returned,stride,c,tok);
         float vals[H/32],peak=0.f;
         for(unsigned j=0;j<H/32;++j){unsigned col=j*32+lane;float sum=0.f;
             for(unsigned z=0;z<n;++z){auto pos=tok*K+slots[z],r=asc_ldcg(inverse+pos),e=unsigned(ids[pos])%P;
@@ -166,6 +170,55 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void combine(__gm__ uint64_t* peer
         float scale=Simt::WarpReduceMaxSync(peak)/127.f;
         if(!lane)*(__gm__ float*)(dst+H)=scale;
         for(unsigned j=0;j<H/32;++j)dst[j*32+lane]=q8(quotient(vals[j],Simt::Max(scale,1.e-30f)));
+    }
+    Simt::ThreadFence();
+}
+// pairs[2*hit] is the original TopK position. Only the lowest matching TopK
+// position owns the packet; summation order is separately determined by physical slot.
+template<bool Network>
+__simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void combineHits(__gm__ uint64_t* peers,__gm__ int32_t* ids,
+    __gm__ float* weights,__gm__ uint32_t* inverse,__gm__ uint32_t* pairs,__gm__ int32_t* dots,
+    __gm__ float* xs,__gm__ float* channel,uint64_t returned,unsigned stride,Shape c,unsigned v,unsigned nr){
+    constexpr unsigned W=32, cols=H/T;
+    static_assert(H%T==0 && T%W==0 && T/W<=W && K<=W);
+    const unsigned t=Simt::GetThreadIdx<0>(),lane=t%W;
+    __ubuf__ float warpPeak[T/W];
+    for(unsigned hit=v;hit<nr;hit+=2*c.cores){
+        const unsigned pos=asc_ldcg(pairs+2*hit),tok=pos/K,base=tok*K;
+        const unsigned e=lane<K?unsigned(asc_ldcg(ids+base+lane))-c.rank*P:P;
+        const unsigned mask=Simt::WarpBallotSync(e<P);
+        if(mask&((1U<<(pos%K))-1))continue;
+
+        const unsigned n=Simt::Popc(mask);
+        const unsigned localRow=e<P?(n==1?hit:asc_ldcg(inverse+base+lane)):0;
+        const float localScale=e<P?asc_ldcg(xs+localRow):0.f;
+        const float localWeight=e<P?asc_ldcg(weights+base+lane):0.f;
+        unsigned key=e<P?e*K+lane:~0U;
+        float vals[cols]={};
+        for(unsigned z=0;z<n;++z){
+            const unsigned slot=n==1?pos%K:Simt::WarpReduceMinSync(key)%K;
+            const unsigned row=Simt::WarpShflSync(localRow,slot),expert=Simt::WarpShflSync(e,slot);
+            const float sf=Simt::WarpShflSync(localScale,slot),w=Simt::WarpShflSync(localWeight,slot);
+            if(lane==slot)key=~0U;
+            #pragma unroll
+            for(unsigned j=0;j<cols;++j){
+                const unsigned col=j*T+t;
+                vals[j]+=product(bf((float(asc_ldcg(dots+uint64_t(row)*H+col))*channel[expert*H+col])*sf),w);
+            }
+        }
+        float peak=0.f;
+        #pragma unroll
+        for(unsigned j=0;j<cols;++j)peak=Simt::Max(peak,Simt::Abs(vals[j]));
+        peak=Simt::WarpReduceMaxSync(peak);
+        Simt::ThreadBarrier(); // previous packet's readers are done with warpPeak
+        if(lane==0)warpPeak[t/W]=peak;
+        Simt::ThreadBarrier();
+        const float scale=Simt::WarpReduceMaxSync(lane<T/W?warpPeak[lane]:0.f)/127.f;
+        auto* dst=returnPacket<Network>(peers,returned,stride,c,tok);
+        if(t==0)*(__gm__ float*)(dst+H)=scale;
+        const float d=Simt::Max(scale,1.e-30f);
+        #pragma unroll
+        for(unsigned j=0;j<cols;++j)dst[j*T+t]=q8(quotient(vals[j],d));
     }
     Simt::ThreadFence();
 }
@@ -328,8 +381,12 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
     trace.begin(Stage::WaitFC2);SyncAll<false>();trace.end(Stage::WaitFC2);
 #ifdef __DAV_C310_VEC__
     trace.begin(Stage::CombineQuant);
-    Simt::VF_CALL<combine<Network>>(Simt::Dim3{T},peers,(__gm__ int32_t*)tmp,(__gm__ float*)(tmp+c.world*bytes),
-        inv,dots,(__gm__ float*)(tmp+l.s2),(__gm__ float*)ch2,Network?gw.l.send:l.returns,gw.l.returnStride,c,v);
+    if constexpr(Chunks>1)
+        Simt::VF_CALL<combineHits<Network>>(Simt::Dim3{T},peers,(__gm__ int32_t*)tmp,(__gm__ float*)(tmp+c.world*bytes),
+            inv,pairs,dots,(__gm__ float*)(tmp+l.s2),(__gm__ float*)ch2,Network?gw.l.send:l.returns,gw.l.returnStride,c,v,nr);
+    else
+        Simt::VF_CALL<combine<Network>>(Simt::Dim3{T},peers,(__gm__ int32_t*)tmp,(__gm__ float*)(tmp+c.world*bytes),
+            inv,dots,(__gm__ float*)(tmp+l.s2),(__gm__ float*)ch2,Network?gw.l.send:l.returns,gw.l.returnStride,c,v);
     trace.end(Stage::CombineQuant);
     if constexpr(Network){
         gw.exchange(2,epoch,trace);
