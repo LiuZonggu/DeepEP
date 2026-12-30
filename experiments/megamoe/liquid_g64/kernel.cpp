@@ -279,6 +279,51 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void fold(GM_ADDR wire,unsigned st
     }
     Simt::ThreadFence();
 }
+// Resolve the ordered return rows once per token. The plan lives in this AIV's UB.
+template<bool Network>
+__simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void foldPlan(GM_ADDR wire,unsigned stride,unsigned header,__gm__ int32_t* ids,
+    __gm__ bfloat16_t* y,Shape c,unsigned v){
+    const unsigned t=Simt::GetThreadIdx<0>();
+    __ubuf__ unsigned offsets[K], count[1];
+    __ubuf__ float scales[K];
+    for(unsigned tok=v;tok<c.bs;tok+=2*c.cores){
+        if(!t){
+            unsigned n=0;
+            if constexpr(Network){
+                for(unsigned h=0;h<4;++h){
+                    const unsigned entry=asc_ldcg((__gm__ uint32_t*)(wire+h*stride)+tok);
+                    unsigned off=h*stride+header+(entry>>16)*(H+64);
+                    // The gateway has already packed these ranks in increasing order.
+                    for(unsigned mask=entry&65535;mask;mask&=mask-1,off+=H+64){
+                        offsets[n]=off;scales[n++]=asc_ldcg((__gm__ float*)(wire+off+H));
+                    }
+                }
+            }else{
+                unsigned mask=0;
+                for(unsigned j=0;j<K;++j){
+                    unsigned id=unsigned(asc_ldcg(ids+tok*K+j));if(id<c.world*P)mask|=1U<<(id/P);
+                }
+                while(mask){
+                    unsigned rank=Simt::Popc((mask&-mask)-1U);mask&=mask-1;
+                    unsigned off=rank*stride+tok*(H+64);
+                    offsets[n]=off;scales[n++]=asc_ldcg((__gm__ float*)(wire+off+H));
+                }
+            }
+            count[0]=n;
+        }
+        Simt::ThreadBarrier();
+        float sum[H/T]={};
+        for(unsigned j=0;j<count[0];++j){
+            auto* row=(__gm__ int8_t*)(wire+offsets[j]);float sf=scales[j];
+            #pragma unroll
+            for(unsigned k=0;k<H/T;++k)sum[k]+=product(float(asc_ldcg(row+k*T+t)),sf);
+        }
+        #pragma unroll
+        for(unsigned k=0;k<H/T;++k)y[tok*H+k*T+t]=Simt::Cast<bfloat16_t,float,RoundMode::CAST_RINT>(sum[k]);
+        Simt::ThreadBarrier(); // Previous token's readers must finish before reusing the plan.
+    }
+    Simt::ThreadFence();
+}
 #endif
 template<unsigned Chunks,bool Network,bool Traced=false>
 __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR tmp,GM_ADDR x,
@@ -412,7 +457,11 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
         gw.exchange(3,epoch,trace);
     }else rankBarrier(peers,c,v);
     trace.begin(Stage::FoldBF16);
-    Simt::VF_CALL<fold<Network>>(Simt::Dim3{T},wire+(Network?gw.l.returns:l.returns),Network?gw.l.packedStride:c.capacity*(H+64),gw.l.header,(__gm__ int32_t*)tmp+c.rank*c.bs*K,(__gm__ bfloat16_t*)y,c,v);
+    auto* returns=wire+(Network?gw.l.returns:l.returns);
+    const unsigned stride=Network?gw.l.packedStride:c.capacity*(H+64);
+    auto* localIds=(__gm__ int32_t*)tmp+c.rank*c.bs*K;
+    if constexpr(Chunks>1)Simt::VF_CALL<foldPlan<Network>>(Simt::Dim3{T},returns,stride,gw.l.header,localIds,(__gm__ bfloat16_t*)y,c,v);
+    else Simt::VF_CALL<fold<Network>>(Simt::Dim3{T},returns,stride,gw.l.header,localIds,(__gm__ bfloat16_t*)y,c,v);
     trace.end(Stage::FoldBF16);
 #endif
 #endif

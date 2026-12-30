@@ -19,6 +19,7 @@ if [[ -f "$sdk/deepep-sdk.json" ]]; then
 fi
 src="$d/kernel.cpp"
 if [[ ${2:-} == --combine-replay ]]; then src="$d/combine_replay.cpp"; fi
+if [[ ${2:-} == --fold-replay ]]; then src="$d/fold_replay.cpp"; fi
 "$cc" "${flags[@]}" "${shflags[@]}" -c "$src" -o "$o/kernel.o"
 "$cc" "${flags[@]}" "${shflags[@]}" -c "$d/acceptance_kernels.cpp" -o "$o/cache.o"
 g++ -std=c++17 -O2 -fPIC -I"$a/include" -c "$d/clock_mailbox.cpp" -o "$o/window.o"
