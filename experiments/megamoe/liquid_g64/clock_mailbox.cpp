@@ -114,3 +114,19 @@ extern "C" void g64_sizes(G64::Shape c,uint64_t* wire,uint64_t* scratch){G64::La
 
 // Off the timed path: the acceptance runner reads the actual GMM bucket boundaries.
 extern "C" uint64_t g64_starts_offset(G64::Shape c){return G64::Layout(c).starts;}
+
+// Off-device layout query for the diagnostic reader. Source IDs and probabilities
+// occupy adjacent active-size arrays; all capacity-sized offsets come from Layout.
+extern "C" void g64_stage_offsets(G64::Shape c,uint64_t* offsets){
+    const G64::Layout l(c);
+    const uint64_t values[]={0,l.rows,l.a1,l.s1,l.a2,l.s2,l.dots,l.inverse};
+    for(unsigned i=0;i<8;++i)offsets[i]=values[i];
+}
+
+extern "C" void g64_return_view(G64::Shape c,uint64_t* fields){
+    const G64::GatewayLayout g(c);
+    fields[0]=g.returns;fields[1]=g.packedStride;fields[2]=g.header;
+}
+extern "C" int g64_readback(void* dest, const void* source, size_t bytes){
+    return aclrtMemcpy(dest,bytes,source,bytes,ACL_MEMCPY_DEVICE_TO_HOST);
+}

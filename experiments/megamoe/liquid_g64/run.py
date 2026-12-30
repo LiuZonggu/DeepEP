@@ -127,7 +127,8 @@ def init_timing(plan,a):
 def run(args):
     rank=dist.get_rank(); w=dist.get_world_size()
     out=args.out;out.mkdir(parents=True,exist_ok=True)
-    plan=Plan(args.library,max(args.bs));dev=plan.device
+    capacity=args.capacity if args.capacity is not None else max(args.bs)
+    plan=Plan(args.library,capacity);dev=plan.device
     if w==64:
         from optimization import node_info
         nodes=[None]*w
@@ -135,9 +136,9 @@ def run(args):
         if rank==0:
             manifest=dict(nodes=[n for n in nodes if n],bs=args.bs,loads=args.loads,ep=w,direct_return=plan.direct_return,input_mode=plan.input_mode,schedule=plan.schedule,
                 H=H,I=I,topk=8,cores=plan.cores,defer_send=bool(plan.schedule&8),accuracy_only=args.accuracy_only,pmu_requested=args.pmu,
-                ab=args.ab,settings={key:os.environ.get(key,"0") for key in
+                ab=args.ab,capacity=capacity,stage_check=args.stage_check,settings={key:os.environ.get(key,"0") for key in
                     ("G64_WEIGHT_FRAME","G64_SPLIT_DECODE","G64_RETURN_OVERLAP")},
-                calls_per_replay=6,retained_calls=[4,5,6],routes=str(args.routes) if args.routes else "synthetic:20261229")
+                calls_per_replay=0 if args.accuracy_only else 6,retained_calls=[] if args.accuracy_only else [4,5,6],routes=str(args.routes) if args.routes else "synthetic:20261229")
             (out/"run_manifest.json").write_text(json.dumps(manifest,indent=2))
     if rank==0:print("Peer windows ready",flush=True)
     torch.npu.matmul.allow_hf32=False
@@ -146,7 +147,8 @@ def run(args):
     primary_smooth=(.5+(torch.arange(E)[:,None]*3+torch.arange(I)[None,:]+rank).remainder(23).float()/24).to(dev)
     smooth=with_replica(primary_smooth)
     stream=torch.npu.Stream()
-    if not args.accuracy_only:init_timing(plan,args)
+    # The A5 clock calibration uses the same gateway QPs as the measured run.
+    if not args.accuracy_only or args.stage_check:init_timing(plan,args)
     results=[]; overview=[]
     for bs in args.bs:
         for name in args.loads:
@@ -175,6 +177,13 @@ def run(args):
                      different=int((y!=ref).sum()),max_abs=float(delta.abs().max()),
                      rel_rmse=float(delta.norm()/ref.float().norm().clamp_min(1e-30)),
                      finite=bool(y.isfinite().all() and ref.isfinite().all()))
+            if args.stage_check:
+                per["max_abs"] = per["max_abs"] if math.isfinite(per["max_abs"]) else None
+                per["rel_rmse"] = per["rel_rmse"] if math.isfinite(per["rel_rmse"]) else None
+                from stage_check import diagnose
+                # Read the same replay used for accuracy before any other forward can reuse scratch.
+                per["stage_check"] = diagnose(plan, inputs, ids, metrics["expert_received_rows"][rank],
+                                               r1, r2, smooth, y, ref)
             if not args.accuracy_only:
                 per.update(timing(plan,forward,stream,x,s,out/f"bs{bs}-{name}"/f"rank{rank:02d}"))
                 if w==64:
@@ -215,10 +224,19 @@ def run(args):
                 result["gateway_bytes_match"]=row["请求字节吻合"]
                 result['passed'] &= result["gateway_bytes_match"]
                 overview.append(row);write_table(out/"optimization.csv",overview)
+            if args.stage_check:
+                result["stages_match"] = all(p["stage_check"]["first_failed"] is None for p in details)
+                from collections import Counter
+                result["first_failed_by_rank_count"] = dict(Counter(p["stage_check"]["first_failed"] or "pass"
+                                                                   for p in details))
+                result["passed"] &= result["stages_match"]
             results.append(result)
             if not rank:
                 (out/'results.json').write_text(json.dumps(results,indent=2,allow_nan=False))
                 print({k:v for k,v in result.items() if k not in ('ranks','routing','native_calls')},flush=True)
+            if args.stage_check and not result["passed"]:
+                plan.close()
+                return False
     plan.close()
     def accept(r):
         if not args.ab:return r["passed"]
@@ -238,7 +256,13 @@ if __name__=='__main__':
     p.add_argument("--ab",action="store_true",help="Keep target misses in results, but only fail the A/B process for correctness, protocol, or execution errors")
     p.add_argument('--routes',type=Path);p.add_argument('--accuracy-only',action='store_true')
     p.add_argument('--pmu',choices=['PipeUtilization','Memory','L2Cache'],help="One native PMU group on EP64 diagnostic replay only")
+    p.add_argument("--stage-check",action="store_true",help="Compare completed replay scratch against an independent stage golden; use with --accuracy-only")
+    p.add_argument("--capacity",type=int,help="Keep the plan allocation of an earlier run when selecting a subset of BS")
     a=p.parse_args()
+    if a.capacity is not None and not max(a.bs)<=a.capacity<=512:
+        p.error("--capacity must cover every selected BS and be at most 512")
+    if a.stage_check and (not a.accuracy_only or int(os.environ.get("WORLD_SIZE",0))!=64):
+        p.error("--stage-check requires --accuracy-only and EP64")
     if a.pmu and (a.accuracy_only or int(os.environ['WORLD_SIZE'])!=64):
         p.error("--pmu requires an EP64 performance run")
     torch.npu.set_device(int(os.environ['LOCAL_RANK']));dist.init_process_group('hccl')

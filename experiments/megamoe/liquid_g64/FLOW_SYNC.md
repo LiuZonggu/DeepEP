@@ -44,3 +44,18 @@ G64_DEFER_SEND=1 bash /root/workspace/DeepEP-roce-support/experiments/megamoe/li
 ```
 
 同提交的单变量对照为 `flow-full`。正式判定看每组 `results.json` 的 `target_met` 和 `passed`。独立 trace 的 `ranks.csv` 新列“跨机两段投递领先本卡建表us”取本卡首个 BuildRoutes 开始时间，减去三个外机对端中最后一次尾段投递的结束时间，并逐对端校验信用、元数据、首段、尾段顺序。它度量投递顺序；实际端到端收益由未打点的四机调用给出。可用 `bash verify_pack42_sim.sh <新的绝对目录> --early-dispatch` 在指令模型逐字节复核五档 BS 的压紧发送区、空槽、尾部保护区和四个主机的分段计数。
+
+
+### 四机回包 acd2ef8：优先复核 BS4 精度
+
+现场 4×16、CANN 9.2.T103、schedule=27、Plan capacity=512。四台融合库 SHA-256 一致。BS4/10/60 × 均衡/P99 六组的 64 卡逐槽计数与请求字节均吻合，每组 64 卡的普通/打点 BF16 均不一致。BS4 均衡已有 1,047,659 / 1,048,576 个 BF16 与 Golden 不同。BS448 均衡在第一次普通 forward 的同步报 507015；现场同一 ELF 的 AIV PC 命中 InputGateway::metadata 内的等待/同步（亦有打包循环），AIC PC 是进入 FC1 前的混合核同步。BS448 和 BS512 均没有完整性能样本。
+
+单独复核最小失败用例时，保留同一 SDK、负载、权重、调度和原申请容量。四台各自设置 NODE_RANK，使用相同 MASTER_ADDR、MASTER_PORT、RUN_ID，同时启动：
+
+```bash
+G64_DEFER_SEND=1 bash /root/workspace/DeepEP-roce-support/experiments/megamoe/liquid_g64/run_pack42_ab.sh \
+  flow-early-dispatch "/root/workspace/megamoe-runs/${RUN_ID:?}" \
+  --bs 4 --loads balanced --capacity 512 --accuracy-only --stage-check
+```
+
+沿用正式流程的 A5 对时校准，以保留首个 case 的通信队列初始使用方式。从普通图回放完成后的现有缓冲读出路由、概率、命中位置、逆映射、Dispatch INT8/scale、SwiGLUQuant INT8/scale、FC2 INT32，以及源卡收到的每个主机的目录、执行 rank 的 INT8 行/scale 和最终 BF16。FP32 scale 逐位对照。FC2 额外用实际 SwiGLU INT8 输入计算独立的 CPU 整数点积，可区分上游误差传播。FC1 点积与 FC2 复用同一缓冲，因此该诊断首次在 SwiGLU 输出发现差异时，候选范围包括 FC1、解码与激活。每个 rank 的 results.json → ranks[].stage_check 保存各项的元素数、差异数及首个不匹配的位置和值；根级 first_failed_by_rank_count 汇总最早可见差异。精度诊断失败返回非零且已写出结果。本方式额外的读取、CPU 参考和通信都在核外，结果没有计时用途。
