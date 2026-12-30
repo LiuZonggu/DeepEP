@@ -72,7 +72,7 @@ class Plan:
         modes=("dense","get","compact","priority","overlap")
         self.input_mode=modes.index(os.getenv("G64_INPUT_MODE","dense")) if self.world==64 else 0
         self.direct_return=os.getenv('G64_DIRECT_RETURN','0')=='1' and self.world==64
-        schedules={"base":0,"net":1,"math":2,"full":3}
+        schedules={"base":0,"net":1,"math":2,"full":3,"early-dispatch":1|2|16}
         self.schedule=schedules[os.getenv("G64_PIPELINE","base")]
         if self.world==64 and os.getenv("G64_DEFER_SEND","1")=="1":self.schedule|=8
         if self.world==16:self.schedule&=2

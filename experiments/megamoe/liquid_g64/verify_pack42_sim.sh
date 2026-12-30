@@ -4,7 +4,7 @@ set -eo pipefail
 d=$(cd "$(dirname "$0")" && pwd); o=${1:?supply an output directory}; mkdir -p "$o"
 source "${ASCEND_HOME_PATH:-/usr/local/Ascend/cann}/set_env.sh"
 src=pack42_sim.cpp; options=()
-case ${2:-} in --send-owner) src=send_owner_sim.cpp ;; --handoff) src=flow_sim.cpp;options=(--handoff) ;; --flow) src=flow_sim.cpp ;; "") ;; *) echo "expected --flow, --handoff or no option" >&2;exit 2 ;; esac
+case ${2:-} in --early-dispatch) src=early_dispatch_sim.cpp ;; --send-owner) src=send_owner_sim.cpp ;; --handoff) src=flow_sim.cpp;options=(--handoff) ;; --flow) src=flow_sim.cpp ;; "") ;; *) echo "expected --early-dispatch, --flow, --handoff, --send-owner or no option" >&2;exit 2 ;; esac
 a=$ASCEND_HOME_PATH; cc="$a/tools/bisheng_compiler/bin/bisheng"; model="$a/tools/simulator/dav_3510/lib"
 pkg=$(python3.11 -c 'import sysconfig;print(sysconfig.get_path("purelib")+"/deep_ep")')
 sdk=${SHMEM_ROOT:-$pkg/_kernel_src/shmem}

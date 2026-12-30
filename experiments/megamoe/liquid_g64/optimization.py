@@ -104,6 +104,30 @@ def input_counts(ids,mode,schedule=0):
     return out
 
 
+def early_dispatch_lead(rank, events, by_stage):
+    """Time from the last outgoing post to the first local route build, on one device."""
+    route_start = min((e["ts"] for e in events if e["args"]["stage"] == "BuildRoutes"), default=None)
+    if route_start is None:
+        raise ValueError(f"Missing BuildRoutes on rank {rank}")
+    last_posts = []
+    for host in range(4):
+        peer = host * 16 + rank % 16
+        if peer == rank:
+            continue
+        stages = ("InputCredit", "InputMetaRoCE", "DispatchRoCE", "InputTailRoCE")
+        ordered = [by_stage.get((stage, peer)) for stage in stages]
+        if any(e is None for e in ordered):
+            raise ValueError(f"Missing early dispatch evidence: rank {rank} -> {peer}")
+        for a, b in zip(ordered, ordered[1:]):
+            if a["ts"] + a["dur"] > b["ts"] + 1e-8:
+                raise ValueError(f"Out-of-order early dispatch: rank {rank} -> {peer}")
+        last_posts.append(ordered[-1]["ts"] + ordered[-1]["dur"])
+    lead = route_start - max(last_posts)
+    if lead < -1e-8:
+        raise ValueError(f"Early dispatch posted after route build began on rank {rank}")
+    return lead
+
+
 def rank_trace(rank,events,bs,links,hosts,direct=None,inputs=None,schedule=0):
     groups=defaultdict(list); by_stage={}
     cube=[]; net=[]; peer_wait=[]; barrier=[]; cube_tail=[]; early_net=[]; first_combine=[]; tail_combine=[]
@@ -221,6 +245,7 @@ def rank_trace(rank,events,bs,links,hosts,direct=None,inputs=None,schedule=0):
     return stages,transfers,{"三个RoCE发送核回收前完成Fold的token":owner_tokens if schedule&8 else None,
         "三个RoCE发送核回收前Fold样本合计us":sum(owner_sample_us) if schedule&8 else None,"本核组权重环交接并集us":length(pair_join),"后段RoCE提交与首段GET阶段交集us":overlap_us(late_posts,head_gets),
         "本机源GET提交与跨机到达等待交集us":overlap_us(prefetch,netwait),"SwiGLU与已放行FC2样本交集us":overlap_us(act_samples,down_samples),
+        "跨机两段投递领先本卡建表us":early_dispatch_lead(rank,events,by_stage) if schedule&16 else None,
         "首个已就绪FC1块开始us":first_issue,
         "已就绪首块与通信交集us":overlap_us([(e["ts"],e["ts"]+e["dur"]) for e in first_tiles],net),
         "后半FC2与前半Combine交集us":overlap_us(cube_tail,first_combine),

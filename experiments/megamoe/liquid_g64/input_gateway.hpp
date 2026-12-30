@@ -136,17 +136,22 @@ struct InputGateway : Gateway {
                 tr.end(st);tr.bytes(st,bytes);
                 if(peer!=c.rank){tr.begin(wt);wait(tag,v,epoch);tr.end(wt);}
             }
+            if(c.schedule&EarlyDispatch)prepareOutgoing(local);
             PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();SyncAll<true>();
         }
-    }
-    __aicore__ void plan() const {
-        for(unsigned i=v;i<68;i+=2*c.cores){
-            unsigned s=i<64?i:c.rank,h=i<64?c.rank/16:i-64;
-            Simt::VF_CALL<inputOrder>(Simt::Dim3{T},(__gm__ int32_t*)tmp+s*c.bs*K,order(i),
-                (__gm__ uint32_t*)(tmp+work.inputCount)+i,c.bs,h,c.rank,c.inputMode>=3);
+        if((c.schedule&EarlyDispatch) && v<4){
+            // This peer granted this epoch's input credit before its metadata PUT.
+            // Head and tail occupy only [0, bs*H); metadata starts at bs*H.
+            postNet(0,epoch,tr,false);
+            postNet(1,epoch,tr,false);
         }
-        PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();SyncAll<true>();
-        if(c.inputMode>=2)for(unsigned j=v;j<4*c.bs;j+=2*c.cores){
+    }
+    __aicore__ void planOrder(unsigned index,unsigned host,__gm__ int32_t* ids) const {
+        Simt::VF_CALL<inputOrder>(Simt::Dim3{T},ids,order(index),
+            (__gm__ uint32_t*)(tmp+work.inputCount)+index,c.bs,host,c.rank,c.inputMode>=3);
+    }
+    __aicore__ void packOutgoing(unsigned lane,unsigned lanes) const {
+        for(unsigned j=lane;j<4*c.bs;j+=lanes){
             unsigned h=j/c.bs,t=j%c.bs;
             if(h==c.rank/16)continue;
             unsigned x=ReadGmBypassDCache(order(64+h)+t);
@@ -154,8 +159,30 @@ struct InputGateway : Gateway {
             unsigned pos=(x&65535U)+((x&InputEarly)?0:count(64+h)&65535U);
             copyBytes(base+l.tx+(uint64_t(h)*c.bs+pos)*H,base+l.publish+t*H,H);
         }
-        // TX rows are not read by tileNeeds or returnDirectory. The existing
-        // mixed WaitDispatch rendezvous publishes the writes before the first send.
+    }
+    // The local, already-remapped TopK is published before the first input credit.
+    // Lanes 16+ can work while lanes 0..15 own the metadata QPs. The two existing
+    // metadata barriers publish the four orders first, then the packed TX rows.
+    __aicore__ void prepareOutgoing(bool local) const {
+        if(v<16)return;
+        const unsigned lane=v-16;
+        if(local){
+            packOutgoing(lane,2*c.cores-16);
+        }else if(lane<4){
+            auto* ids=(__gm__ int32_t*)(base+l.publish+c.bs*(H+4));
+            planOrder(64+lane,lane,ids);
+        }
+    }
+    __aicore__ void plan() const {
+        const bool early=c.schedule&EarlyDispatch;
+        for(unsigned i=v;i<(early?64U:68U);i+=2*c.cores){
+            const unsigned source=i<64?i:c.rank,host=i<64?c.rank/16:i-64;
+            planOrder(i,host,(__gm__ int32_t*)tmp+source*c.bs*K);
+        }
+        // In the early schedule only this lane's receiver order is produced here.
+        // tileNeeds reads other lanes' orders, so the map publication is still collective.
+        PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();SyncAll<true>();
+        if(!early && c.inputMode>=2)packOutgoing(v,2*c.cores);
         if(!(c.schedule&FlowNet)){PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();SyncAll<true>();}
     }
     __aicore__ unsigned gets(unsigned h,unsigned peer,unsigned wave) const {
@@ -268,7 +295,7 @@ struct InputGateway : Gateway {
     }
     template<bool Traced>
     __aicore__ void stream(unsigned epoch,const StageTrace<Traced>& tr) const {
-        if((c.schedule&FlowNet) && v<4){
+        if((c.schedule&FlowNet) && !(c.schedule&EarlyDispatch) && v<4){
             postNet(0,epoch,tr,false);
             postNet(1,epoch,tr,false);
         }

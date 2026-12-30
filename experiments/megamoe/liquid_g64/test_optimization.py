@@ -45,6 +45,25 @@ def fixture(out,bs):
 
 
 class Optimization(unittest.TestCase):
+    def test_early_dispatch_requires_complete_posts_to_all_three_peers(self):
+        from optimization import early_dispatch_lead
+        rank = 17
+        peers = (1, 33, 49)
+        stages = ("InputCredit", "InputMetaRoCE", "DispatchRoCE", "InputTailRoCE")
+        events = [{"ts": 20., "args": {"stage": "BuildRoutes"}}]
+        by_stage = {(st, peer): {"ts": float(2*j), "dur": 1.} for j, st in enumerate(stages) for peer in peers}
+        self.assertEqual(early_dispatch_lead(rank, events, by_stage), 13.)
+        tail = by_stage["InputTailRoCE", 49]
+        tail["ts"] = 21.
+        with self.assertRaisesRegex(ValueError,"after route build"):
+            early_dispatch_lead(rank, events, by_stage)
+        tail["ts"] = 4.
+        with self.assertRaisesRegex(ValueError,"Out-of-order"):
+            early_dispatch_lead(rank, events, by_stage)
+        del by_stage["InputTailRoCE", 49]
+        with self.assertRaisesRegex(ValueError,"Missing early dispatch"):
+            early_dispatch_lead(rank, events, by_stage)
+
     def test_distinct_token_rank_vs_distinct_token_host(self):
         bs=4
         x=np.tile(np.array([160,161,162,163,170,171,320,321],np.int32),(64,bs,1))

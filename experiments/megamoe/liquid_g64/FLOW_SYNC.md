@@ -27,3 +27,20 @@ bash "$D/run_pack42_ab.sh" flow-suite "/root/workspace/megamoe-runs/$RUN_ID" --b
 无硬件时，可用 `python3.11 audit_flow_routes.py --routes <现场 node0> --out <输出.csv>` 复核 5 个 BS × 2 路由的行覆盖，或用 `bash verify_pack42_sim.sh <新目录> --flow` 对比多核模型的真实串行/流水权重解码、两次点积、激活和 FP32 scale。模型测试采用缩小的 FC1 K / FC2 N、非空/空专家和不整齐的源切点，使用生产的设备函数；不含跨机网络，不能替代 EP64 验收。
 
 **2026-12-30 验证。** T101 的 dav_3510 模型上，3 个 AIC 核组、9 行（含空专家和非对齐源切点）的串行与流水对照：13,824 个 INT8 激活、9 个 FP32 scale 和 4,608 个非零 FC2 INT32 点积均逐位相同。各核各波首个非空样本的 SwiGLU 与已放行 FC2 块交集为 881 个模型周期；与其余 AIC 的 FC1 阶段样本交集为 0。该小夹具不能验证四机网络性能。单核组的局部信用交接另测，也逐位相同。15 项 CPU 测试通过，串行及双波共享库都构建成功；旧版真实四机两份 BS448 trace 共 4,608 条链路的字节重新核对无差异。EP16 空闲窗口在启动前被另一作业占用，没有提交物理作业。新 EP64 端到端时延待验收。
+
+## 四机提前投递跨机激活（flow-early-dispatch）
+
+`flow-full` 在本卡收到 64 个源的元数据、完成专家分桶和输入计划后，才提交本卡给三个外机网关的两段 INT8 激活。发端只需要本地已改派的 TopK、INT8 输入和本轮对端信用。历史 `78b9bd1` 四机 BS448 的密集配置中，均衡/P99 两种路由的正式耗时分别为 3358.774/3532.974 µs。均衡 trace 中各卡首个 FC1 时刻的中位数为放行后 941.181 µs。
+
+`flow-early-dispatch` 把发端工作放到已有的两个元数据交换阶段：跨机交换时，空闲的 AIV 16–19 只读本卡物理 TopK，给四个目的主机建首段/尾段目录；机内交换时，AIV 16–55 按目录打包。第二次已有的核间同步发布 TX 后，三个跨机 QP owner 各自在原 QP1 提交首段、首段 epoch、尾段、尾段 epoch，随后开始本卡专家建表。目的缓冲的前 `BS × 4096` 字节容纳压紧数据，其后是 scale、ID、概率；每段即使为空也提交 epoch。机内 GET 继续等对应分段到达、网关授权和本地 quiet。发端源缓冲仍在既有队列回收和跨轮信用下复用。[DeepGEMM low-latency Dispatch](https://github.com/deepseek-ai/DeepGEMM-Ascend/blob/fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7/deep_gemm/include/deep_gemm/mega_moe.hpp#L851-L928) · [case4 同号网关的发布与接收](https://github.com/yunxing520/DeepEP/blob/e0939aa363526ae50bdf5ac125bcfd66a49b0327/experiments/megamoe/csrc/kernels/mega_moe_ep64/transport.hpp#L84-L160)
+
+按验收的固定种子路由去重，BS4 均衡有 58/192 条有向跨机链路整包为空。BS448 均衡首段/尾段为 11,816/9,706 行，P99 为 9,090/67,133 行，对应四机合计 88,154,112/312,209,408 B 跨机 INT8 激活。两项均为按路由推导的应用层数据量，不含元数据和 epoch。
+
+四机按 README 设置 `NODE_RANK`、`MASTER_ADDR`、`MASTER_PORT` 和新 `RUN_ID` 后，同时执行：
+
+```bash
+G64_DEFER_SEND=1 bash /root/workspace/DeepEP-roce-support/experiments/megamoe/liquid_g64/run_pack42_ab.sh \
+  flow-early-dispatch "/root/workspace/megamoe-runs/${RUN_ID:?}" --bs 4 10 60 448 512 --loads balanced p99
+```
+
+同提交的单变量对照为 `flow-full`。正式判定看每组 `results.json` 的 `target_met` 和 `passed`。独立 trace 的 `ranks.csv` 新列“跨机两段投递领先本卡建表us”取本卡首个 BuildRoutes 开始时间，减去三个外机对端中最后一次尾段投递的结束时间，并逐对端校验信用、元数据、首段、尾段顺序。它度量投递顺序；实际端到端收益由未打点的四机调用给出。可用 `bash verify_pack42_sim.sh <新的绝对目录> --early-dispatch` 在指令模型逐字节复核五档 BS 的压紧发送区、空槽、尾部保护区和四个主机的分段计数。
