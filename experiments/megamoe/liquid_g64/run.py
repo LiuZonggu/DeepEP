@@ -136,8 +136,8 @@ def run(args):
         if rank==0:
             manifest=dict(nodes=[n for n in nodes if n],bs=args.bs,loads=args.loads,ep=w,direct_return=plan.direct_return,input_mode=plan.input_mode,schedule=plan.schedule,
                 H=H,I=I,topk=8,cores=plan.cores,defer_send=bool(plan.schedule&8),accuracy_only=args.accuracy_only,pmu_requested=args.pmu,
-                ab=args.ab,capacity=capacity,stage_check=args.stage_check,settings={key:os.environ.get(key,"0") for key in
-                    ("G64_WEIGHT_FRAME","G64_SPLIT_DECODE","G64_RETURN_OVERLAP")},
+                ab=args.ab,capacity=capacity,stage_check=args.stage_check,chunks=getattr(plan,"chunks",0),settings={key:os.environ.get(key,"0") for key in
+                    ("G64_WEIGHT_FRAME","G64_SPLIT_DECODE","G64_RETURN_OVERLAP","G64_CHUNKS")},
                 calls_per_replay=0 if args.accuracy_only else 6,retained_calls=[] if args.accuracy_only else [4,5,6],routes=str(args.routes) if args.routes else "synthetic:20261229")
             (out/"run_manifest.json").write_text(json.dumps(manifest,indent=2))
     if rank==0:print("Peer windows ready",flush=True)
@@ -204,7 +204,7 @@ def run(args):
                                                   for t in sorted(pmu_dir.rglob(pat))]
             details=[None]*w;dist.all_gather_object(details,per);graph.reset()
             acc=all(p["finite"] and p["different"]==0 for p in details)
-            result=dict(ep=w,bs=bs,load=name,direct_return=plan.direct_return,input_mode=plan.input_mode,schedule=plan.schedule,target_us=TARGET[bs],accuracy=acc,
+            result=dict(ep=w,bs=bs,load=name,direct_return=plan.direct_return,input_mode=plan.input_mode,schedule=plan.schedule,chunks=getattr(plan,"chunks",0),target_us=TARGET[bs],accuracy=acc,
                         different=sum(p["different"] for p in details),routing=metrics,ranks=details)
             if not args.accuracy_only:
                 times=[max(p["us"][j] for p in details) for j in range(6)]

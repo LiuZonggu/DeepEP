@@ -11,7 +11,7 @@ H, I, K = 4096, 1536, 8
 
 
 class Shape(C.Structure):
-    _fields_ = [(f, C.c_uint32) for f in ("world", "rank", "bs", "capacity", "cores", "weights", "direct_return", "input_mode", "schedule")]
+    _fields_ = [(f, C.c_uint32) for f in ("world", "rank", "bs", "capacity", "cores", "weights", "direct_return", "input_mode", "schedule", "chunks")]
 
 
 def exchange_partner(tensor):
@@ -77,12 +77,16 @@ class Plan:
         if self.world==64 and os.getenv("G64_DEFER_SEND","1")=="1":self.schedule|=8
         if self.world==16:self.schedule&=2
         if self.schedule&1 and self.input_mode!=4:raise ValueError("Network pipelining requires G64_INPUT_MODE=overlap")
+        chunk_env=os.getenv("G64_CHUNKS","0").strip()
+        self.chunks=int(chunk_env) if chunk_env else 0
+        if self.chunks not in (0,1,4,8,16,32):
+            raise ValueError("G64_CHUNKS must be one of 0,1,4,8,16,32")
         self.gateway=self.mailbox=0
         if self.world==64:
             boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip()
             visible=os.environ.get("ASCEND_RT_VISIBLE_DEVICES","")
             ranks=[None]*64
-            dist.all_gather_object(ranks,(boot,visible,self.device.index,self.direct_return,self.input_mode,self.schedule,self.capacity))
+            dist.all_gather_object(ranks,(boot,visible,self.device.index,self.direct_return,self.input_mode,self.schedule,self.capacity,self.chunks))
             if len({r[3:] for r in ranks})!=1:raise ValueError('EP64 gateway options differ across ranks')
             hosts={r[0] for r in ranks}
             for first in range(0,64,16):
@@ -124,7 +128,9 @@ class Plan:
             self.gateway=0
 
     def shape(self,bs):
-        return Shape(self.world,self.rank,bs,self.capacity,self.cores)
+        shape=Shape(self.world,self.rank,bs,self.capacity,self.cores)
+        shape.chunks=getattr(self,"chunks",0)
+        return shape
 
     def prepare(self,x,scale,ids,probs,w1,w2,smooth,y,stamps=None):
         bs=x.size(0)

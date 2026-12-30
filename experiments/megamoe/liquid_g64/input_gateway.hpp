@@ -407,7 +407,7 @@ struct InputGateway : Gateway {
                         wait(Got0+bit/16,bit%16,epoch);
                     }
                     if(first)tr.begin(wave?Stage::FirstLateSeal:Stage::FirstEarlySeal);
-                    for(unsigned i=0;i<n;++i)gather(row+i);
+                    gatherRows(row,n);
                     PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();
                     WriteGmBypassDCache(seals+index,epoch);
                     if(first)tr.end(wave?Stage::FirstLateSeal:Stage::FirstEarlySeal);
@@ -442,6 +442,13 @@ struct InputGateway : Gateway {
         }
     }
     __aicore__ void gather(unsigned r) const {
+        GM_ADDR src;
+        GM_ADDR sc;
+        gatherSource(r,src,sc);
+        copyBytes(tmp+work.a1+uint64_t(r)*H,src,H);
+        WriteGmBypassDCache((__gm__ uint32_t*)(tmp+work.s1)+r,ReadGmBypassDCache((__gm__ uint32_t*)sc));
+    }
+    __aicore__ void gatherSource(unsigned r,GM_ADDR& src,GM_ADDR& sc) const {
         auto* pairs=(__gm__ uint32_t*)(tmp+work.rows);
         unsigned tok=ReadGmBypassDCache(pairs+2*r)/K,s=tok/c.bs,t=tok%c.bs,pos=t;
         if(s%16==c.rank%16 && s!=c.rank && c.inputMode>=2){
@@ -449,8 +456,43 @@ struct InputGateway : Gateway {
             pos=(x&65535U)+((x&InputEarly)?0:count(s)&65535U);
         }
         GM_ADDR pkt=base+input(s);
-        copyBytes(tmp+work.a1+uint64_t(r)*H,pkt+pos*H,H);
-        WriteGmBypassDCache((__gm__ uint32_t*)(tmp+work.s1)+r,ReadGmBypassDCache((__gm__ uint32_t*)(pkt+c.bs*H)+t));
+        src=pkt+uint64_t(pos)*H;
+        sc=pkt+uint64_t(c.bs)*H+uint64_t(t)*4;
+    }
+    __aicore__ void loadGatherRow(unsigned r,unsigned bank) const {
+        GM_ADDR src;
+        GM_ADDR sc;
+        gatherSource(r,src,sc);
+        AscendC::GlobalTensor<uint8_t> g; g.SetGlobalBuffer(src);
+        AscendC::LocalTensor<uint8_t> ub(AscendC::TPosition::VECCALC,bank*H,H);
+        AscendC::DataCopyExtParams p{1,H,0,0,0};
+        AscendC::DataCopyPad(ub,g,p,AscendC::DataCopyPadExtParams<uint8_t>{false,0,0,0});
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(bank);
+        WriteGmBypassDCache((__gm__ uint32_t*)(tmp+work.s1)+r,ReadGmBypassDCache((__gm__ uint32_t*)sc));
+    }
+    __aicore__ void storeGatherRow(unsigned r,unsigned bank) const {
+        AscendC::GlobalTensor<uint8_t> g; g.SetGlobalBuffer(tmp+work.a1+uint64_t(r)*H);
+        AscendC::LocalTensor<uint8_t> ub(AscendC::TPosition::VECCALC,bank*H,H);
+        AscendC::DataCopyExtParams p{1,H,0,0,0};
+        AscendC::DataCopyPad(g,ub,p);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(bank);
+    }
+    // Two-bank row pipeline: next row's MTE2 load overlaps the previous MTE3 store.
+    __aicore__ void gatherRows(unsigned row,unsigned n) const {
+        if(!n)return;
+        loadGatherRow(row,0);
+        for(unsigned i=0;i<n;++i){
+            const unsigned bank=i&1;
+            if(i+1<n){
+                const unsigned next=(i+1)&1;
+                if(i+1>=2)AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(next);
+                loadGatherRow(row+i+1,next);
+            }
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(bank);
+            storeGatherRow(row+i,bank);
+        }
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>((n-1)&1);
+        if(n>=2)AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>((n-2)&1);
     }
 };
 }

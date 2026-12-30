@@ -612,14 +612,30 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
 }
 }
 #define G64_ARGS p[0],p[1],p[2],p[3],p[4],p[5],p[6],p[7],p[8],p[9],p[10],p[11],p[12],p[13],c
+template<bool Network,bool Trace,unsigned Chunks,bool Wave=false>
+static void g64_launch_chunks(void* stream,uint8_t** p,G64::Shape c,uint8_t* stamps){
+    G64::mega_moe_g64<Chunks,Network,Trace,Wave><<<c.cores,nullptr,stream>>>(G64_ARGS,stamps);
+}
 template<bool Network,bool Trace>
 static void g64_launch(void* stream,uint8_t** p,G64::Shape c,uint8_t* stamps){
-    if(c.bs<=10)G64::mega_moe_g64<1,Network,Trace><<<c.cores,nullptr,stream>>>(G64_ARGS,stamps);
+    unsigned chunks=c.chunks?c.chunks:(c.bs<=10?1U:32U);
 #ifdef G64_RETURN_OVERLAP
-    else if(c.bs>=448 && (c.world*c.bs)%32==0)
-        G64::mega_moe_g64<32,Network,Trace,true><<<c.cores,nullptr,stream>>>(G64_ARGS,stamps);
+    if(c.bs>=448 && (c.world*c.bs)%32==0 && chunks==32){
+        g64_launch_chunks<Network,Trace,32,true>(stream,p,c,stamps);return;
+    }
 #endif
-    else G64::mega_moe_g64<32,Network,Trace><<<c.cores,nullptr,stream>>>(G64_ARGS,stamps);
+    if constexpr(Network){
+        switch(chunks){
+            case 1: g64_launch_chunks<Network,Trace,1>(stream,p,c,stamps);break;
+            case 4: g64_launch_chunks<Network,Trace,4>(stream,p,c,stamps);break;
+            case 8: g64_launch_chunks<Network,Trace,8>(stream,p,c,stamps);break;
+            case 16: g64_launch_chunks<Network,Trace,16>(stream,p,c,stamps);break;
+            default: g64_launch_chunks<Network,Trace,32>(stream,p,c,stamps);break;
+        }
+    }else{
+        if(chunks==1)g64_launch_chunks<Network,Trace,1>(stream,p,c,stamps);
+        else g64_launch_chunks<Network,Trace,32>(stream,p,c,stamps);
+    }
 }
 extern "C" void g64_forward(void* stream,uint8_t** p,G64::Shape c){
     if(c.world==64)g64_launch<true,false>(stream,p,c,nullptr);
