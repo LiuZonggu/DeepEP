@@ -59,3 +59,29 @@ G64_DEFER_SEND=1 bash /root/workspace/DeepEP-roce-support/experiments/megamoe/li
 ```
 
 沿用正式流程的 A5 对时校准，以保留首个 case 的通信队列初始使用方式。从普通图回放完成后的现有缓冲读出路由、概率、命中位置、逆映射、Dispatch INT8/scale、SwiGLUQuant INT8/scale、FC2 INT32，以及源卡收到的每个主机的目录、执行 rank 的 INT8 行/scale 和最终 BF16。FP32 scale 逐位对照。FC2 额外用实际 SwiGLU INT8 输入计算独立的 CPU 整数点积，可区分上游误差传播。FC1 点积与 FC2 复用同一缓冲，因此该诊断首次在 SwiGLU 输出发现差异时，候选范围包括 FC1、解码与激活。每个 rank 的 results.json → ranks[].stage_check 保存各项的元素数、差异数及首个不匹配的位置和值；根级 first_failed_by_rank_count 汇总最早可见差异。精度诊断失败返回非零且已写出结果。本方式额外的读取、CPU 参考和通信都在核外，结果没有计时用途。
+
+### BS4：SwiGLUQuant 发布完成前等待向量管线
+
+四机 `d6c36ce` 的 BS4 均衡、capacity=512 回包中，64 卡 Dispatch INT8 共 8,388,608 个元素、2,048 个 scale、路由和逆映射均逐项正确。64 卡首个失配项均为 SwiGLU INT8（2,394,515 / 3,145,728）；用实际 INT8 激活在 CPU 重算 FC2，仍有 7,443,461 / 8,388,608 个 INT32 不同。该回包只测精度。
+
+在单张 Ascend950PR 上按现场 rank 0 重放 32 条专家行，FC1 使用 20 个计算核组、FC2 使用 28 个，权重使用 G64 K128 帧和分离解码，沿用原先的共享 INT32 工作区。原普通核的标量发布者在发出激活 VF 后就能置完成位，FC2 可能在向量管线读完 FC1、写完 INT8 之前消费激活并覆盖 FC1。将两层点积写到不同地址的诊断恢复了激活精度，FC2 对实际输入仍有错误。只在 FC1 结束处增加全核同步也未消除错误。
+
+修复在每个非空激活分片的本 AIV 上执行 `SetFlag<V_S>` / `WaitFlag<V_S>`，随后发布已有完成位。它覆盖普通核和打点核、FC2 首波与尾波。同一进程、同一缓冲、同一完整输入的普通核对照如下；点积用独立 CPU INT32 检查：
+
+| rank 0 的 BS4 检查项 | 原版不同数 | 修复后不同数 | 元素数 |
+|---|---:|---:|---:|
+| FC1 INT32（单独截在 FC1 结束） | 0 | 0 | 98,304 |
+| SwiGLU INT8 | 43,415 | 0 | 49,152 |
+| SwiGLU FP32 scale | 32 | 0 | 32 |
+| FC2 INT32（Golden 输入） | 131,072 | 0 | 131,072 |
+| FC2 INT32（实际输入） | 117,248 | 0 | 131,072 |
+
+物理单卡复跑：在常规 CANN/SHMEM 动态库环境中，设置 `D=/root/workspace/DeepEP-roce-support/experiments/megamoe/liquid_g64`、`OUT` 为新的绝对路径，`DEVICE` 为当前空闲卡号。执行：
+
+```bash
+bash "$D/build.sh" "$OUT/build" --activation-replay
+OMP_NUM_THREADS=4 python3.11 "$D/replay_activation.py" --library "$OUT/build/libliquid_g64.so" \
+  --device "${DEVICE:?}" --out "$OUT/check"
+```
+
+单卡回放从已分桶输入开始，不含跨机网络。四机先按上节命令在同容量、同路由上复核整核 BF16；此测试没有新时延，也没有覆盖此前 BS448 在输入元数据交换处的停止。

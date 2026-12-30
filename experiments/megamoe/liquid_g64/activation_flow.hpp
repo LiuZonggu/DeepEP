@@ -93,6 +93,10 @@ struct ActivationTiles {
         PipeBarrier<PIPE_MTE3>();
         Simt::VF_CALL<activation<H>>(Simt::Dim3{T},dots+uint64_t(lo)*H,pairs+2*lo,channel,inputScale+lo,
                                     smooth,codes+uint64_t(lo)*I,outputScale+lo,hi-lo,0U,1U);
+        // VF_CALL is issued on V. Wait on the issuing AIV before S releases
+        // the codes to FC2 and permits it to overwrite these FC1 output rows.
+        SetFlag<HardEvent::V_S>(EVENT_ID0);
+        WaitFlag<HardEvent::V_S>(EVENT_ID0);
         if constexpr(Traced)if(!seen){tr->end(sample);seen=true;}
         publish(complete+owner);
     }
