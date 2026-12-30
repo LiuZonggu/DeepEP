@@ -27,6 +27,10 @@ run_profile(){
 }
 if [[ "$profile" == flow-suite ]]; then
     for p in all flow-net flow-math flow-full; do run_profile "$p" "$@"; done
+    if [[ $NODE_RANK == 0 ]]; then
+        PYTHONPATH="$d${PYTHONPATH:+:$PYTHONPATH}" python3.11 -c \
+            'import sys;from pathlib import Path;from optimization import write_flow_ab;write_flow_ab(Path(sys.argv[1]))' "$out"
+    fi
 elif [[ "$profile" == suite ]]; then
     for p in baseline frame decode weights direct get compact priority overlap tail all; do run_profile "$p" "$@"; done
 else

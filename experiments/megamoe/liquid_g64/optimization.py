@@ -174,11 +174,12 @@ def rank_trace(rank,events,bs,links,hosts,direct=None,inputs=None,schedule=0):
     first_issue=min((e["ts"] for e in first_tiles),default=None)
     act_samples=[(e["ts"],e["ts"]+e["dur"]) for e in events if e["args"]["stage"] in ("ActHeadBlock","ActTailBlock")]
     down_samples=[(e["ts"],e["ts"]+e["dur"]) for e in events if e["args"]["stage"] in ("DownHeadBlock","DownTailBlock")]
+    pair_join=[(e["ts"],e["ts"]+e["dur"]) for e in events if e["args"]["stage"]=="ProjectionJoin"]
     prefetch=[(e["ts"],e["ts"]+e["dur"]) for e in events if e["args"]["stage"] in ("LocalHeadGet","LocalTailGet")]
     netwait=[(e["ts"],e["ts"]+e["dur"]) for e in events if e["args"]["stage"] in ("WaitDispatchRoCE","WaitInputTailRoCE")]
     late_posts=[(e["ts"],e["ts"]+e["dur"]) for e in events if e["args"]["stage"]=="InputTailRoCE" and e["cat"]=="RoCE"]
     head_gets=[(e["ts"],e["ts"]+e["dur"]) for e in events if e["args"]["stage"] in ("DispatchUDMA","LocalHeadGet") and e["cat"]=="UDMA"]
-    return stages,transfers,{"后段RoCE提交与首段GET阶段交集us":overlap_us(late_posts,head_gets),
+    return stages,transfers,{"本核组权重环交接并集us":length(pair_join),"后段RoCE提交与首段GET阶段交集us":overlap_us(late_posts,head_gets),
         "本机源GET提交与跨机到达等待交集us":overlap_us(prefetch,netwait),"SwiGLU与已放行FC2样本交集us":overlap_us(act_samples,down_samples),
         "首个已就绪FC1块开始us":first_issue,
         "已就绪首块与通信交集us":overlap_us([(e["ts"],e["ts"]+e["dur"]) for e in first_tiles],net),
@@ -289,3 +290,33 @@ def node_info(library):
                 shmem_library_sha256=hashlib.sha256(lib.read_bytes()).hexdigest() if lib.is_file() else None,
                 environment={k:os.environ.get(k) for k in ("ASCEND_RT_VISIBLE_DEVICES","HCCL_NPU_SOCKET_PORT_RANGE",
                     "HCCL_HOST_SOCKET_PORT_RANGE","HCCL_OP_EXPANSION_MODE")})
+
+def write_flow_ab(root):
+    """Compare the same logical inputs and fail closed on missing evidence, not on a target miss."""
+    profiles=("all","flow-net","flow-math","flow-full")
+    rows=[];baseline={}
+    for mode,profile in enumerate(profiles):
+        cases=json.loads((root/profile/"results.json").read_text())
+        if not cases:raise ValueError(f"Empty flow profile {profile}")
+        seen=set()
+        for case in cases:
+            key=(case["bs"],case["load"]);route=case["routing"]["route_sha256"]
+            if key in seen or case["schedule"]!=mode or case["input_mode"]!=4 or not case["direct_return"]:
+                raise ValueError(f"Inconsistent flow profile {profile}: {key}")
+            seen.add(key)
+            if "mean_us" not in case:continue  # an accuracy-only suite has no timings to compare
+            if not (case["accuracy"] and case["routing_matches_device"] and case["trace_matches_plain"] and case["gateway_bytes_match"]):
+                raise ValueError(f"Incomplete validation: {profile} {key}")
+            t=case["mean_us"]
+            if not mode:baseline[key]=(route,t)
+            if key not in baseline or baseline[key][0]!=route:raise ValueError(f"Different routes: {profile} {key}")
+            with (root/profile/f"bs{key[0]}-{key[1]}"/"ranks.csv").open(encoding="utf-8-sig") as f:ranks=list(csv.DictReader(f))
+            if sorted(int(x["rank"]) for x in ranks)!=list(range(64)):raise ValueError("Missing EP64 ranks")
+            gain=baseline[key][1]-t
+            row={"BS":key[0],"负载":key[1],"调度":profile,"原生三次最大卡均值us":t,"相对all节省us":gain,
+                 "相对all降幅%":100*gain/baseline[key][1],"目标达标":case["target_met"]}
+            for metric in ("混合核屏障并集us","本核组权重环交接并集us","本机源GET提交与跨机到达等待交集us","SwiGLU与已放行FC2样本交集us"):
+                row[metric+"(64卡中位)"]=float(np.median([float(x[metric]) for x in ranks]))
+            rows.append(row)
+        if baseline and seen!=set(baseline):raise ValueError(f"Different flow case set: {profile}")
+    if rows:write_table(root/"flow-comparison.csv",rows)

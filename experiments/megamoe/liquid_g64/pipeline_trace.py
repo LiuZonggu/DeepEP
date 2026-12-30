@@ -22,7 +22,7 @@ LABELS = {"ProjectionJoin":"本核组权重环交接","ActHeadBlock":"已就绪�
           "WaitDispatch":"等待 Dispatch 就绪", "WaitFC1":"等待 FC1 完成",
           "WaitActivation":"等待激活完成", "WaitFC2":"等待 FC2 完成"}
 COLORS = {"计算":"#126c87", "路由与搬运":"#778596", "RoCE":"#db7720", "UDMA":"#36966e",
-          "等待本地队列":"#a6874b","本卡复制":"#8d76ac", "等待对端":"#c35668", "核间屏障":"#bac3c9"}
+          "核组内交接":"#887aa7","等待本地队列":"#a6874b","本卡复制":"#8d76ac", "等待对端":"#c35668", "核间屏障":"#bac3c9"}
 
 
 def describe(stage, rank, lane, selective=False, schedule=0):
@@ -63,7 +63,8 @@ def describe(stage, rank, lane, selective=False, schedule=0):
     name=LABELS[stage]
     if stage in ("RoutedFC1","FC2","FC2Tail"):
         return name+(" · Cube" if sub==0 else " · W4 解码 / 供数"),"计算",{}
-    if stage.startswith("Wait") or stage=="ProjectionJoin":return name,"核间屏障",{}
+    if stage=="ProjectionJoin":return name,"核组内交接",{}
+    if stage.startswith("Wait"):return name,"核间屏障",{}
     if stage in FLOW_SAMPLES:return name,"计算",{}
     return name,("计算" if stage in ("SwiGLUQuant","CombineQuant","CombineTail","FoldBF16") else "路由与搬运"),{}
 
@@ -144,7 +145,7 @@ def _overview(path, info, events):
          f'<text x="20" y="29" font-size="19">EP{info["ep"]} · BS{info["bs"]} · {info["load"]} · Rank {info["overview_rank"]} 核内流水</text>',
          '<text x="20" y="53" font-size="12">显示打点跨度最长的 rank；横轴是相对 rank 0 放行时刻的 µs。悬停查看阶段、对端和时长。</text>']
     for j,(label,color) in enumerate(COLORS.items()):
-        x=20+155*j
+        x=20+int(1300*j/len(COLORS))
         svg += [f'<rect x="{x}" y="67" width="14" height="10" fill="{color}"/>',
                 f'<text x="{x+19}" y="77" font-size="12">{label}</text>']
     for j in range(9):
