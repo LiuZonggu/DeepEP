@@ -17,12 +17,14 @@ if [[ -f "$sdk/deepep-sdk.json" ]]; then
     pi=$(python3.11 -c 'import json,sys;print(int(json.load(open(sys.argv[1]))["build"]["hns_1825_pi_on_chip"]))' "$sdk/deepep-sdk.json")
     shflags+=("-DACLSHMEMI_HNS_1825_PI_ON_CHIP=$pi")
 fi
+if [[ ${G64_RETURN_OVERLAP:-0} == 1 ]]; then flags+=(-DG64_RETURN_OVERLAP=1); fi
 src="$d/kernel.cpp"
 if [[ ${2:-} == --combine-replay ]]; then src="$d/combine_replay.cpp"; fi
 if [[ ${2:-} == --fold-replay ]]; then src="$d/fold_replay.cpp"; fi
 extra=()
-if [[ ${2:-} == --intra-replay ]]; then
+if [[ ${2:-} == --intra-replay || ${2:-} == --tail-replay ]]; then
     src="$d/intra_replay.cpp"
+    if [[ ${2:-} == --tail-replay ]]; then src="$d/tail_replay.cpp"; fi
     g++ -std=c++17 -O2 -fPIC -I"$a/include" -I"$sdk/include" -I"$sdk/src" -c "$d/intra_replay_host.cpp" -o "$o/intra_host.o"
     extra+=("$o/intra_host.o")
 fi

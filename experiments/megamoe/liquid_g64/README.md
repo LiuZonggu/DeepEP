@@ -24,6 +24,8 @@ python3.11 "$D/replay_combine.py" --library "$OUT/build/libliquid_g64.so" --rout
 
 阶段回放使用真实路由、合成 FC2 数据，只对比旧/新本地回包（含原始 scale 字节、空槽、逆序八命中和空 rank）。原生 profiler 的一次同进程 A/B 用于初筛；这个耗时不含跨卡传输，不能替代四机验收。 [2026-12-30 实验记录](COMBINE_BS448_20261230.md)。
 
+**BS448/512 双波候选。** 构建时设置 `G64_RETURN_OVERLAP=1` 开启，默认仍用串行调度。见[两波调度、EP16 实测及四机对照方法](RETURN_OVERLAP.md)。
+
 **单机验证四机中的机内阶段。** [BS448 实测结果：Fold、ReturnUDMA、Dispatch](INTRA_BS448_20261230.md)。先用 `npu-smi info` 检查空闲。设 `D=/root/workspace/DeepEP-roce-support/experiments/megamoe/liquid_g64`，`ROUTES` 为包含现场 `bs448-balanced/routes.npy` 和 `bs448-p99/routes.npy` 的绝对目录，`OUT` 为新的绝对结果目录。两次构建须使用与相应运行相同的 CANN/SHMEM 库；若不设置 `SHMEM_ROOT`，运行时将已装 wheel 的 `deep_ep/.libs` 加入 `LD_LIBRARY_PATH`，与 `run_all.sh` 保持一致。
 
 ```bash

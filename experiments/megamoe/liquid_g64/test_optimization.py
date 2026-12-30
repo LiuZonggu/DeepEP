@@ -54,6 +54,25 @@ class Optimization(unittest.TestCase):
         self.assertEqual(link_load("ReturnRoCE",16,0,bs,links,hosts),(2*bs,2*bs,512+2*bs*4160,1))
         self.assertEqual(link_load("ReturnRoCE",48,0,bs,links,hosts),(0,0,512,1))
 
+    def test_wave_charges_all_bytes_and_only_real_overlap(self):
+        from optimization import rank_trace
+        bs=4; ids=np.tile(np.arange(8,dtype=np.int32)+160,(64,bs,1));links,hosts=traffic_counts(ids)
+        trace=[]
+        def emit(stage,lane,a,b,cat,**meta):
+            trace.append(dict(name=stage,ts=a,dur=b-a,cat=cat,args=dict(stage=stage,rank=0,
+                engine="AIC" if lane%3==0 else "AIV0",group=lane//3,**meta)))
+        args=dict(peer_rank=1,qp=0,transport="UDMA")
+        byte_count=4*bs*4160
+        emit("FC2Tail",0,1,9,"计算");emit("CombineQuant",31,5,12,"计算")
+        emit("ReturnUDMAFirst",2,15,21,"UDMA",data_bytes=byte_count//2,**args)
+        emit("CombineTail",31,17,30,"计算")
+        emit("ReturnUDMA",2,35,42,"UDMA",data_bytes=byte_count//2,**args)
+        emit("WaitReturnUDMA",2,42,47,"等待对端",**args)
+        _,tr,r=rank_trace(0,trace,bs,links,hosts)
+        self.assertEqual((r["后半FC2与前半Combine交集us"],r["前半UDMA与后半Combine交集us"]),(4,4))
+        self.assertEqual((len(tr),tr[0]["数据请求B(设备)"],tr[0]["数据请求B(推导)"],tr[0]["数据PUT数"]),(1,byte_count,byte_count,4))
+        self.assertEqual((tr[0]["发送及quiet耗时us"],tr[0]["等对端提交us"]),(13,5))
+
     def test_one_case_tables_and_independent_replays(self):
         bs=4
         with tempfile.TemporaryDirectory() as d:

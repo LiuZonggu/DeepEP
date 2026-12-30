@@ -26,7 +26,11 @@ namespace G64 {
     X(CombineQuant) \
     X(ReturnDirectory) \
     X(PackReturn) \
-    X(FoldBF16)
+    X(FoldBF16) \
+    X(FC2Tail) \
+    X(WaitFC2Tail) \
+    X(CombineTail) \
+    X(ReturnUDMAFirst)
 #define G64_STAGE_ENUM(s) s,
 enum class Stage : unsigned { G64_STAGE_LIST(G64_STAGE_ENUM) Count };
 #undef G64_STAGE_ENUM

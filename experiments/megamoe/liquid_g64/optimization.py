@@ -53,12 +53,16 @@ def link_load(stage,rank,peer,bs,links,hosts):
 
 def rank_trace(rank,events,bs,links,hosts):
     groups=defaultdict(list); by_stage={}
-    cube=[]; net=[]; peer_wait=[]; barrier=[]
+    cube=[]; net=[]; peer_wait=[]; barrier=[]; cube_tail=[]; early_net=[]; first_combine=[]; tail_combine=[]
     for e in events:
         a=e["args"]; stage=a["stage"]; engine=a["engine"]
         interval=(e["ts"],e["ts"]+e["dur"])
         groups[(e["name"],engine)].append(e)
-        if stage in ("RoutedFC1","FC2") and engine=="AIC":cube.append(interval)
+        if stage in ("RoutedFC1","FC2","FC2Tail") and engine=="AIC":cube.append(interval)
+        if stage=="FC2Tail" and engine=="AIC":cube_tail.append(interval)
+        if stage=="ReturnUDMAFirst" and e["cat"]=="UDMA":early_net.append(interval)
+        if stage=="CombineQuant":first_combine.append(interval)
+        if stage=="CombineTail":tail_combine.append(interval)
         if e["cat"] in ("UDMA","RoCE"):net.append(interval)
         if e["cat"]=="等待对端":peer_wait.append(interval)
         if e["cat"]=="核间屏障":barrier.append(interval)
@@ -75,11 +79,16 @@ def rank_trace(rank,events,bs,links,hosts):
             "最晚结束核组":slow["args"]["group"],"结束拖尾(max-p50)us":end-float(np.median(ends))})
     transfers=[]
     for (stage,peer),e in by_stage.items():
-        if stage not in GATEWAYS or rank==peer:continue
+        if stage not in GATEWAYS or stage=="ReturnUDMAFirst" or rank==peer:continue
         a=e["args"]; size=a["data_bytes"]; dur=e["dur"]
+        early=by_stage.get(("ReturnUDMAFirst",peer)) if stage=="ReturnUDMA" else None
+        early_bytes=early["args"]["data_bytes"] if early else 0
+        early_us=early["dur"] if early else 0
+        size+=early_bytes;dur+=early_us
         live,slots,predicted,requests=link_load(stage,rank,peer,bs,links,hosts)
         transfers.append({"发送rank":rank,"对端rank":peer,"阶段":stage,"传输":a["transport"],"QP":a["qp"],
             "发起及quiet核组":a["group"],"AIV":a["engine"],"数据PUT数":requests,"数据请求B(设备)":size,
+            "前半UDMA字节":early_bytes,"前半UDMA提交至quiet_us":early_us,
             "提交标志B(协议)":32 if a["transport"]=="UDMA" else 4,"数据请求B(推导)":predicted,
             "有效行(路由)":live,"发送行槽(协议)":slots,
             "发送及quiet耗时us":dur,"等对端提交us":by_stage[("Wait"+stage,peer)]["dur"],
@@ -88,7 +97,9 @@ def rank_trace(rank,events,bs,links,hosts):
     c,n=length(cube),length(net)
     overlap=max(0.,min(c,n,c+n-length(cube+net)))
     first=min(e["ts"] for e in events);last=max(e["ts"]+e["dur"] for e in events)
-    return stages,transfers,{"打点首入us":first,"打点末出us":last,"打点跨度us":last-first,
+    def overlap_us(a,b):return max(0.,length(a)+length(b)-length(a+b))
+    return stages,transfers,{"后半FC2与前半Combine交集us":overlap_us(cube_tail,first_combine),
+        "前半UDMA与后半Combine交集us":overlap_us(early_net,tail_combine),"打点首入us":first,"打点末出us":last,"打点跨度us":last-first,
         "AIC投影区间us":c,"通信区间us":n,"投影通信重叠us":overlap,"未被投影覆盖通信us":n-overlap,
         "等对端并集us":length(peer_wait),"混合核屏障并集us":length(barrier)}
 

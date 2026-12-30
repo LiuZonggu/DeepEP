@@ -8,7 +8,8 @@ import numpy as np
 # Gateway fields: dispatch/return, and the actual transport used by the owning AIV.
 GATEWAYS = {"DispatchRoCE": ("Dispatch", False), "DispatchUDMA": ("Dispatch", True),
             "ReturnUDMA": ("Combine", True), "ReturnRoCE": ("Combine", False)}
-LABELS = {"Publish":"Dispatch 输入打包", "ReadMetadata":"读取路由元数据",
+WAVE_STAGES={"ReturnUDMAFirst","FC2Tail","WaitFC2Tail","CombineTail"}
+LABELS = {"FC2Tail":"后半批 FC2","WaitFC2Tail":"等待两波任务交接","CombineTail":"后半批卡内加权 + INT8 量化","Publish":"Dispatch 输入打包", "ReadMetadata":"读取路由元数据",
           "BuildRoutes":"路由计数 / 前缀和 / 建表", "GatherRows":"收集专家输入行", "RoutedFC1":"路由专家 FC1",
           "SwiGLUQuant":"SwiGLU + INT8 量化", "FC2":"FC2", "CombineQuant":"卡内加权 + INT8 量化",
           "ReturnDirectory":"回传目录", "PackReturn":"回传行打包", "FoldBF16":"按执行 rank 归并 → BF16",
@@ -21,8 +22,8 @@ COLORS = {"计算":"#126c87", "路由与搬运":"#778596", "RoCE":"#db7720", "UD
 def describe(stage, rank, lane):
     group, sub = divmod(lane, 3)
     gate = stage.removeprefix("Wait")
-    if gate in GATEWAYS:
-        phase,local = GATEWAYS[gate]
+    if gate in GATEWAYS or gate=="ReturnUDMAFirst":
+        phase,local = ("Combine 前半",True) if gate=="ReturnUDMAFirst" else GATEWAYS[gate]
         v = group*2+sub-1
         if sub==0 or not 0<=v<(16 if local else 4):
             raise ValueError(f"{stage} on invalid lane {lane} at rank {rank}")
@@ -34,10 +35,10 @@ def describe(stage, rank, lane):
         if peer!=rank:args["qp"]=0 if local else 1
         return f"{phase} · {transport} · {op}", "等待对端" if stage!=gate else transport, args
     name=LABELS[stage]
-    if stage in ("RoutedFC1","FC2"):
+    if stage in ("RoutedFC1","FC2","FC2Tail"):
         return name+(" · Cube" if sub==0 else " · W4 解码 / 供数"),"计算",{}
     if stage.startswith("Wait"):return name,"核间屏障",{}
-    return name,("计算" if stage in ("SwiGLUQuant","CombineQuant","FoldBF16") else "路由与搬运"),{}
+    return name,("计算" if stage in ("SwiGLUQuant","CombineQuant","CombineTail","FoldBF16") else "路由与搬运"),{}
 
 
 def write_trace(folder, names, stamps, clocks, *, bs, load, cycles_per_us, reference, release_skew):
@@ -50,7 +51,9 @@ def write_trace(folder, names, stamps, clocks, *, bs, load, cycles_per_us, refer
         raise ValueError("Incomplete or reversed device timestamp pair")
     for stage in ("RoutedFC1","FC2"):
         if not valid[:,:,names.index(stage)].all():raise ValueError(f"Missing {stage} on a core")
-    if not valid.any(axis=1).all():raise ValueError("Missing device stage on a rank")
+    wave=any(s in names and valid[:,:,names.index(s)].any() for s in WAVE_STAGES)
+    required=[i for i,s in enumerate(names) if wave or s not in WAVE_STAGES]
+    if not valid[:,:,required].any(axis=1).all():raise ValueError("Missing device stage on a rank")
     events=[]; spans=[]
     def meta(key,pid,tid,**args):
         events.append(dict(ph="M",name=key,pid=pid,tid=tid,args=args))
@@ -66,7 +69,7 @@ def write_trace(folder, names, stamps, clocks, *, bs, load, cycles_per_us, refer
             for i in np.flatnonzero(valid[rank,lane]):
                 start,end,data_bytes=map(int,stamps[rank,lane,i]); stage=names[i]
                 label,category,extra=describe(stage,rank,lane)
-                if stage in GATEWAYS:
+                if stage in GATEWAYS or stage=="ReturnUDMAFirst":
                     if data_bytes<=0:raise ValueError(f"Missing gateway byte count: rank {rank}, lane {lane}, {stage}")
                     extra["data_bytes"]=data_bytes  # sum of actual transfer descriptors; excludes commit
                 events.append(dict(ph="X",pid=pid,tid=tid,name=label,cat=category,

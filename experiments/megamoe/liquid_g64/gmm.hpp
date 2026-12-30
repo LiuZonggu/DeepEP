@@ -157,9 +157,9 @@ __aicore__ inline void Consume(__gm__ int8_t* x, uint32_t k, uint32_t m, uint32_
 }
 #endif
 
-template<unsigned K, unsigned N>
+template<unsigned K, unsigned N,int Half=-1>
 __aicore__ inline void Project(__gm__ int8_t* x, GM_ADDR w, GM_ADDR meta, __gm__ uint32_t* starts,
-                               __gm__ int32_t* dots, uint32_t experts, uint32_t cores) {
+                               __gm__ int32_t* dots, uint32_t experts, uint32_t cores,__gm__ uint32_t* cut=nullptr) {
 #if defined(__DAV_C310_VEC__) || defined(__DAV_C310_CUBE__)
     using namespace AscendC;
 #ifdef __DAV_C310_CUBE__
@@ -175,7 +175,9 @@ __aicore__ inline void Project(__gm__ int8_t* x, GM_ADDR w, GM_ADDR meta, __gm__
     uint32_t task=GetBlockIdx()/GetTaskRation(), sequence=0, begin=0;
     constexpr uint32_t columns=N/tile;
     for (uint32_t e=0; e<experts; ++e) {
-        const uint32_t end=ReadGmBypassDCache(starts+e+1);
+        if constexpr(Half==0)begin=ReadGmBypassDCache(starts+e);
+        if constexpr(Half==1)begin=ReadGmBypassDCache(cut+e);
+        const uint32_t end=Half==0?ReadGmBypassDCache(cut+e):ReadGmBypassDCache(starts+e+1);
         const uint32_t tasks=((end-begin+tile-1)/tile)*columns;
         for (;task<tasks;task+=cores) {
             const uint32_t row=begin+task/columns*tile, col=task%columns;
