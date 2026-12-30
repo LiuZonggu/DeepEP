@@ -76,6 +76,7 @@ class Plan:
         self.schedule=schedules[os.getenv("G64_PIPELINE","base")]
         if self.world==64 and os.getenv("G64_DEFER_SEND","1")=="1":self.schedule|=8
         if self.world==16:self.schedule&=2
+        if os.getenv("G64_NO_FLOW_MATH","0")=="1": self.schedule&=~2
         if self.schedule&1 and self.input_mode!=4:raise ValueError("Network pipelining requires G64_INPUT_MODE=overlap")
         chunk_env=os.getenv("G64_CHUNKS","0").strip()
         self.chunks=int(chunk_env) if chunk_env else 0

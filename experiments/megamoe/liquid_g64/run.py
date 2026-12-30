@@ -137,7 +137,7 @@ def run(args):
             manifest=dict(nodes=[n for n in nodes if n],bs=args.bs,loads=args.loads,ep=w,direct_return=plan.direct_return,input_mode=plan.input_mode,schedule=plan.schedule,
                 H=H,I=I,topk=8,cores=plan.cores,defer_send=bool(plan.schedule&8),accuracy_only=args.accuracy_only,pmu_requested=args.pmu,
                 ab=args.ab,capacity=capacity,stage_check=args.stage_check,chunks=getattr(plan,"chunks",0),settings={key:os.environ.get(key,"0") for key in
-                    ("G64_WEIGHT_FRAME","G64_SPLIT_DECODE","G64_RETURN_OVERLAP","G64_CHUNKS")},
+                    ("G64_WEIGHT_FRAME","G64_SPLIT_DECODE","G64_RETURN_OVERLAP","G64_CHUNKS","G64_NO_FLOW_MATH")},
                 calls_per_replay=0 if args.accuracy_only else 6,retained_calls=[] if args.accuracy_only else [4,5,6],routes=str(args.routes) if args.routes else "synthetic:20261229")
             (out/"run_manifest.json").write_text(json.dumps(manifest,indent=2))
     if rank==0:print("Peer windows ready",flush=True)
