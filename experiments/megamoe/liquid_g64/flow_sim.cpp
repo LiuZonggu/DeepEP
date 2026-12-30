@@ -135,8 +135,10 @@ int main(int argc,char** argv){
     for(unsigned i=0;i<Rows*I;++i)badCodes+=got->codes[i]!=ref->codes[i];
     for(unsigned i=0;i<Rows;++i)badScales+=std::memcmp(got->ys+i,ref->ys+i,4)!=0;
     for(unsigned i=0;i<Rows*DN;++i){badOutput+=got->final[i]!=ref->final[i];nonzero+=ref->final[i]!=0;}
-    std::printf("%s: codes=%u different=%u; FP32 scales=%u different=%u; FC2 INT32=%u different=%u nonzero=%u\n",
-                local?"handoff":"two projections",Rows*I,badCodes,Rows,badScales,Rows*DN,badOutput,nonzero);
+    std::printf("%s: codes=%u different=%u; FP32 scales=%u different=%u",local?"handoff":"two projections",
+                Rows*I,badCodes,Rows,badScales);
+    if(!local)std::printf("; FC2 INT32=%u different=%u nonzero=%u",Rows*DN,badOutput,nonzero);
+    std::puts("");
     for(unsigned lane=0;lane<3*Cores;++lane)for(auto s:{Stage::RoutedFC1,Stage::ActHeadBlock,Stage::ActTailBlock,Stage::DownHeadBlock,Stage::DownTailBlock}){
         auto* v=got->trace+(lane*unsigned(Stage::Count)+unsigned(s))*TraceWords;
         if(v[0])std::printf("model_cycles lane=%u stage=%u begin=%lld end=%lld\n",lane,unsigned(s),(long long)v[0],(long long)v[1]);

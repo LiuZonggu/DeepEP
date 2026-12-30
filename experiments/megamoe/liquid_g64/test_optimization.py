@@ -126,6 +126,16 @@ class Optimization(unittest.TestCase):
         _,_,metrics=rank_trace(0,events,4,None,None,schedule=2)
         self.assertEqual(metrics["SwiGLU与已放行FC2样本交集us"],8)
 
+    def test_local_prefetch_accounted_on_issuer_with_empty_destination(self):
+        from optimization import input_counts
+        ids=np.full((64,4,8),-1,np.int32)
+        ids[0,0,0]=10;ids[0,0,1]=12 # slot zero moves to source 0; slot 2 still executes at rank 1.
+        ids[16,2,0]=10
+        totals=input_counts(ids,4,1)
+        self.assertEqual(totals["LocalHeadGet",1,0]+totals["LocalTailGet",1,0],4096)
+        self.assertEqual(totals["LocalHeadGet",1,2]+totals["LocalTailGet",1,2],0)
+        self.assertEqual(totals["DispatchUDMA",1,0][2]+totals["InputTailUDMA",1,0][2],8192)
+
     def test_one_case_tables_and_independent_replays(self):
         bs=4
         with tempfile.TemporaryDirectory() as d:
