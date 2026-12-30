@@ -22,7 +22,7 @@ python3.11 "$D/replay_combine.py" --library "$OUT/build/libliquid_g64.so" --rout
   --rank 1 --device "$DEVICE" --out "$OUT/run"
 ```
 
-阶段回放使用真实路由、合成 FC2 数据，只对比旧/新本地回包（含原始 scale 字节、空槽、逆序八命中和空 rank）。原生 profiler 的一次同进程 A/B 用于初筛；这个耗时不含跨卡传输，不能替代四机验收。
+阶段回放使用真实路由、合成 FC2 数据，只对比旧/新本地回包（含原始 scale 字节、空槽、逆序八命中和空 rank）。原生 profiler 的一次同进程 A/B 用于初筛；这个耗时不含跨卡传输，不能替代四机验收。 [2026-12-30 实验记录](COMBINE_BS448_20261230.md)。
 
 参考：[DeepGEMM low-latency 调度](https://github.com/deepseek-ai/DeepGEMM-Ascend/blob/fd5d22d/deep_gemm/include/deep_gemm/mega_moe.hpp)；[EP64 case4 网关协议](https://github.com/yunxing520/DeepEP/blob/3871871bb7bbe06fe6acdc88157c7981ce1eacab/experiments/megamoe/EP64_PIPELINE.md)。两者没有替代本用例的 G64 权重解码或黄金数值顺序。
 
