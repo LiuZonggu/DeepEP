@@ -367,7 +367,8 @@ __aicore__ inline void fc2Return(GM_ADDR peersAddr,GM_ADDR tmp,GM_ADDR w2,GM_ADD
         PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();
     }
 #endif
-    trace.begin(Stage::WaitFC2);SyncAll<false>();trace.end(Stage::WaitFC2);
+    PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();
+    trace.begin(Stage::WaitFC2);SyncAll<false>();DataSyncBarrier<MemDsbT::DDR>();trace.end(Stage::WaitFC2);
     if constexpr(Wave){
         if(GetBlockIdx()/GetTaskRation()<projectionPairs){
             trace.begin(Stage::FC2Tail);
@@ -383,7 +384,8 @@ __aicore__ inline void fc2Return(GM_ADDR peersAddr,GM_ADDR tmp,GM_ADDR w2,GM_ADD
         }
         PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();
 #endif
-        trace.begin(Stage::WaitFC2Tail);SyncAll<false>();trace.end(Stage::WaitFC2Tail);
+        PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();
+        trace.begin(Stage::WaitFC2Tail);SyncAll<false>();DataSyncBarrier<MemDsbT::DDR>();trace.end(Stage::WaitFC2Tail);
     }
 #ifdef __DAV_C310_VEC__
     if constexpr(Wave){
@@ -526,7 +528,7 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
     }
 #endif
     if(flow.up || (Network && c.inputMode==4)){PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();}
-    trace.begin(Stage::WaitDispatch);SyncAll<false>();trace.end(Stage::WaitDispatch);
+    trace.begin(Stage::WaitDispatch);SyncAll<false>();DataSyncBarrier<MemDsbT::DDR>();trace.end(Stage::WaitDispatch);
     if(Network && c.inputMode==4){
         if(GetBlockIdx()/GetTaskRation()<8){
 #ifdef __DAV_C310_VEC__
@@ -548,14 +550,16 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
     if(flow.up){
         trace.begin(Stage::ProjectionJoin);nextProjection();trace.end(Stage::ProjectionJoin);
     }else{
-        trace.begin(Stage::WaitFC1);SyncAll<false>();trace.end(Stage::WaitFC1);
+        PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();
+        trace.begin(Stage::WaitFC1);SyncAll<false>();DataSyncBarrier<MemDsbT::DDR>();trace.end(Stage::WaitFC1);
 #ifdef __DAV_C310_VEC__
         trace.begin(Stage::SwiGLUQuant);
         Simt::VF_CALL<activation<2*I>>(Simt::Dim3{T},dots,pairs,(__gm__ float*)ch1,(__gm__ float*)(tmp+l.s1),
             (__gm__ float*)smooth,(__gm__ int8_t*)(tmp+l.a2),(__gm__ float*)(tmp+l.s2),nr,v,workers);
         trace.end(Stage::SwiGLUQuant);
 #endif
-        trace.begin(Stage::WaitActivation);SyncAll<false>();trace.end(Stage::WaitActivation);
+        PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();
+        trace.begin(Stage::WaitActivation);SyncAll<false>();DataSyncBarrier<MemDsbT::DDR>();trace.end(Stage::WaitActivation);
     }
     fc2Return<Chunks,Network,Wave>(peersAddr,tmp,w2,m2,ch2,c,epoch,trace,flow);
 #ifdef __DAV_C310_VEC__
