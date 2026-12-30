@@ -346,13 +346,13 @@ __aicore__ inline void fc2Return(GM_ADDR peersAddr,GM_ADDR tmp,GM_ADDR w2,GM_ADD
     const uint64_t ret=Network?gw.l.send:l.returns;
 #endif
     trace.begin(Stage::FC2);
-    Project<I,H,Wave?0:-1>((__gm__ int8_t*)(tmp+l.a2),w2,m2,starts,dots,P,c.cores,cut);
+    Project<I,H,Wave?0:-1>((__gm__ int8_t*)(tmp+l.a2),w2,m2,starts,dots,P,c.cores,cut,c.weights>>2);
     trace.end(Stage::FC2);
     trace.begin(Stage::WaitFC2);SyncAll<false>();trace.end(Stage::WaitFC2);
     if constexpr(Wave){
         if(GetBlockIdx()/GetTaskRation()<projectionPairs){
             trace.begin(Stage::FC2Tail);
-            Project<I,H,1>((__gm__ int8_t*)(tmp+l.a2),w2,m2,starts,dots,P,projectionPairs,cut);
+            Project<I,H,1>((__gm__ int8_t*)(tmp+l.a2),w2,m2,starts,dots,P,projectionPairs,cut,c.weights>>2);
             trace.end(Stage::FC2Tail);
         }
 #ifdef __DAV_C310_VEC__
@@ -474,7 +474,7 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
 #endif
     trace.begin(Stage::WaitDispatch);SyncAll<false>();trace.end(Stage::WaitDispatch);
     trace.begin(Stage::RoutedFC1);
-    Project<H,2*I>((__gm__ int8_t*)(tmp+l.a1),w1,m1,starts,dots,P,c.cores);
+    Project<H,2*I>((__gm__ int8_t*)(tmp+l.a1),w1,m1,starts,dots,P,c.cores,nullptr,c.weights&3U);
     trace.end(Stage::RoutedFC1);
     trace.begin(Stage::WaitFC1);SyncAll<false>();trace.end(Stage::WaitFC1);
 #ifdef __DAV_C310_VEC__

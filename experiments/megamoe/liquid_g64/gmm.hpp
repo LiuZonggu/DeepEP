@@ -93,8 +93,38 @@ __simd_vf__ inline void ExpandK128(__ubuf__ uint8_t* input, __ubuf__ uint8_t* ou
         ExpandPlane<3>(input, output, src, dst, step, offset, nibbles, signBits, byteMask, highMask, lowOffset, bytes, pairs);
     }
 }
+// Input is already in G64's [step,bias] format, two successive K64 groups.
+__simd_vf__ inline void splitAdd(__ubuf__ uint8_t* x,__ubuf__ uint8_t* y) {
+    auto lanes=asc_create_mask_b8(PAT_ALL); auto pairs=asc_create_mask_b16(PAT_ALL);
+    vector_uint8_t nib; vector_uint16_t bytemask,sign;
+    asc_duplicate_scalar(nib,uint8_t(15)); asc_duplicate_scalar(bytemask,uint16_t(255));
+    asc_duplicate_scalar(sign,uint16_t(0x8080));
+    auto* meta=reinterpret_cast<__ubuf__ uint16_t*>(x+16384);
+    for(uint16_t i=0;i<32;++i){
+        #pragma unroll
+        for(unsigned g=0;g<2;++g){
+            vector_uint16_t sb,step,bias,lp,hp;
+            vector_uint8_t packed,lo,hi;
+            asc_loadalign_brc_elem2datablock(sb,meta+256*g+i*8);
+            asc_and(step,sb,bytemask,pairs);
+            asc_shiftright_scalar(bias,sb,int16_t(8),pairs);
+            asc_mul_scalar(bias,bias,uint16_t(257),pairs);
+            asc_xor(bias,bias,sign,pairs);
+            asc_loadalign(packed,x+g*8192+i*256);
+            asc_and(lo,packed,nib,lanes);
+            asc_shiftright_scalar(hi,packed,int16_t(4),lanes);
+            asc_mul(lp,reinterpret_cast<vector_uint16_t&>(lo),step,pairs);
+            asc_mul(hp,reinterpret_cast<vector_uint16_t&>(hi),step,pairs);
+            asc_add(lo,reinterpret_cast<vector_uint8_t&>(lp),reinterpret_cast<vector_uint8_t&>(bias),lanes);
+            asc_add(hi,reinterpret_cast<vector_uint8_t&>(hp),reinterpret_cast<vector_uint8_t&>(bias),lanes);
+            asc_storealign(y+2*g*8192+i*256,lo,lanes);
+            asc_storealign(y+(2*g+1)*8192+i*256,hi,lanes);
+        }
+    }
+}
+
 __aicore__ inline void Produce(__gm__ uint8_t* packed, __gm__ uint8_t* params,
-                               uint32_t group, uint32_t sequence, bool valid, bool streamWeight)
+                               uint32_t group, uint32_t sequence, bool valid, bool streamWeight,unsigned mode)
 {
     const uint32_t producer = get_subblockid();
     const uint32_t bank = sequence % 2;
@@ -103,7 +133,10 @@ __aicore__ inline void Produce(__gm__ uint8_t* packed, __gm__ uint8_t* params,
     auto* output = reinterpret_cast<__ubuf__ uint8_t*>(2 * inputBytes + bank * halfBytes);
     auto* l1 = reinterpret_cast<__cbuf__ uint8_t*>(slot * tileBytes + producer * halfBytes);
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(bank);
-    if (valid) {
+    if (valid && (mode&1U)) {
+        copy_gm_to_ubuf_align_v2(input,packed+uint64_t(group/2)*inputBytes,
+            0,1,inputBytes,0,0,false,streamWeight?uint8_t(asc_load_l2_cache_mode::NOTALLOC_KEEP):0,0,0);
+    } else if (valid) {
         copy_gm_to_ubuf_align_v2(input, packed + uint64_t(group) * tile * 32,
                                  0, 1, packedBytes, 0, 0, false,
                                  streamWeight ? uint8_t(asc_load_l2_cache_mode::NOTALLOC_KEEP) : 0, 0, 0);
@@ -113,7 +146,8 @@ __aicore__ inline void Produce(__gm__ uint8_t* packed, __gm__ uint8_t* params,
     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(bank);
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(bank);
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(bank);
-    ExpandK128(input, output, valid);
+    if(valid && (mode&2U))asc_vf_call<splitAdd>(input,output);
+    else ExpandK128(input, output, valid);
     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(bank);
     AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(bank);
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(bank);
@@ -159,7 +193,7 @@ __aicore__ inline void Consume(__gm__ int8_t* x, uint32_t k, uint32_t m, uint32_
 
 template<unsigned K, unsigned N,int Half=-1>
 __aicore__ inline void Project(__gm__ int8_t* x, GM_ADDR w, GM_ADDR meta, __gm__ uint32_t* starts,
-                               __gm__ int32_t* dots, uint32_t experts, uint32_t cores,__gm__ uint32_t* cut=nullptr) {
+                               __gm__ int32_t* dots, uint32_t experts, uint32_t cores,__gm__ uint32_t* cut=nullptr,unsigned weightMode=0) {
 #if defined(__DAV_C310_VEC__) || defined(__DAV_C310_CUBE__)
     using namespace AscendC;
 #ifdef __DAV_C310_CUBE__
@@ -185,7 +219,7 @@ __aicore__ inline void Project(__gm__ int8_t* x, GM_ADDR w, GM_ADDR meta, __gm__
             for (uint32_t g=0;g<K/tile;++g,++sequence) {
 #ifdef __DAV_C310_VEC__
                 Produce(w,meta,((e*columns+col)*(K/64)+g*4+get_subblockid()*2),
-                        sequence,true,end-begin<=tile);
+                        sequence,true,end-begin<=tile,weightMode);
 #else
                 Consume(x+uint64_t(row)*K+g*tile,K,m,sequence,g==0,g+1==K/tile);
 #endif

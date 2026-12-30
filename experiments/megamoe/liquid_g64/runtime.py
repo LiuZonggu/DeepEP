@@ -11,7 +11,7 @@ H, I, K = 4096, 1536, 8
 
 
 class Shape(C.Structure):
-    _fields_ = [(f, C.c_uint32) for f in ("world", "rank", "bs", "capacity", "cores")]
+    _fields_ = [(f, C.c_uint32) for f in ("world", "rank", "bs", "capacity", "cores", "weights")]
 
 
 def exchange_partner(tensor):
@@ -35,6 +35,17 @@ def pack_weights(pack):
     w=pack.fused_weight.view(torch.uint8).reshape(e,g,n//256,256,32).transpose(1,2).contiguous()
     meta=torch.stack((pack.group_scale,pack.group_bias),-1).reshape(e,g,n//256,256,2).transpose(1,2).contiguous()
     return tuple(with_replica(t) for t in (w,meta,pack.channel_scale.contiguous()))
+
+
+def projection_weights(w, framed, split):
+    # Both K64 groups of a producer must arrive with their original step/bias bytes.
+    data,meta,ch=w
+    mode=2 if split and int(meta[...,0].max().item())<=17 else 0
+    if framed:
+        e,n,g=data.shape[:3]
+        data=torch.cat((data.reshape(e,n,g//2,16384),meta.reshape(e,n,g//2,1024)),dim=-1)
+        mode|=1
+    return (data,meta,ch),mode
 
 
 class Plan:
@@ -118,10 +129,15 @@ class Plan:
         for t,s,d in zip(tensors,shapes,types,strict=True):
             if tuple(t.shape)!=s or t.dtype!=d or t.device!=self.device or not t.is_contiguous():
                 raise ValueError(f"Expected contiguous {d} {s} on {self.device}, got {t.shape}, {t.dtype}, {t.device}")
-        buffers=[self.scratch,*tensors]
+        framed=os.getenv("G64_WEIGHT_FRAME","0")=="1"
+        split=os.getenv("G64_SPLIT_DECODE","0")=="1"
+        w1,mode1=projection_weights(w1,framed,split)
+        w2,mode2=projection_weights(w2,framed,split)
+        buffers=[self.scratch,x,scale,ids,probs,*w1,*w2,smooth,y]
         base=self.gateway or self.peers.data_ptr()
         args=(C.c_void_p*(len(buffers)+1))(base,*(t.data_ptr() for t in buffers))
         shape=self.shape(bs)
+        shape.weights=mode1|(mode2<<2)
         if stamps is not None:
             if self.world!=64:raise ValueError("Gateway pipeline tracing requires EP64")
             self.lib.g64_trace_stages.restype=C.c_char_p
