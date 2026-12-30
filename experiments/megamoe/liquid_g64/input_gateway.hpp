@@ -4,6 +4,7 @@
 #ifdef __DAV_C310_VEC__
 namespace G64 {
 constexpr unsigned InputEarly=1U<<16,InputMine=1U<<17,InputLive=1U<<18;
+template<bool Inverse>
 __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void inputOrder(__gm__ int32_t* ids,__gm__ uint32_t* map,
     __gm__ uint32_t* count,unsigned bs,unsigned host,unsigned rank,bool split){
     unsigned t=Simt::GetThreadIdx<0>(),lane=t%32,warp=t/32,carry=0;
@@ -24,7 +25,13 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void inputOrder(__gm__ int32_t* id
         Simt::ThreadBarrier();
         unsigned before=carry+sum-add;
         for(unsigned w=0;w<T/32;++w){unsigned n=totals[w];if(w<warp)before+=n;carry+=n;}
-        if(tok<bs)asc_stcg(map+tok,tag|((tag&InputEarly)?before&65535U:before>>16));
+        if(tok<bs){
+            if constexpr(Inverse){
+                // Head tokens occupy the front; tail tokens grow backward from
+                // the end. Their counts sum to at most bs, including empty waves.
+                if(live)asc_stcg(map+(head?(before&65535U):bs-1-(before>>16)),tok);
+            }else asc_stcg(map+tok,tag|(head?(before&65535U):(before>>16)));
+        }
         Simt::ThreadBarrier();
     }
     if(!t)asc_stcg(count,carry);
@@ -146,8 +153,9 @@ struct InputGateway : Gateway {
             postNet(1,epoch,tr,false);
         }
     }
+    template<bool Inverse=false>
     __aicore__ void planOrder(unsigned index,unsigned host,__gm__ int32_t* ids) const {
-        Simt::VF_CALL<inputOrder>(Simt::Dim3{T},ids,order(index),
+        Simt::VF_CALL<inputOrder<Inverse>>(Simt::Dim3{T},ids,order(index),
             (__gm__ uint32_t*)(tmp+work.inputCount)+index,c.bs,host,c.rank,c.inputMode>=3);
     }
     __aicore__ void packOutgoing(unsigned lane,unsigned lanes) const {
@@ -160,13 +168,40 @@ struct InputGateway : Gateway {
             copyBytes(base+l.tx+(uint64_t(h)*c.bs+pos)*H,base+l.publish+t*H,H);
         }
     }
+    // A worker owns fixed output rows in each host's BS-row window. Its route
+    // entry chooses only the source row; no map entry contributes to a store address.
+    __aicore__ void packOutputRows(unsigned lane,unsigned lanes) const {
+        for(unsigned host=0;host<4;++host){
+            if(host==c.rank/16)continue;
+            const unsigned lengths=count(64+host);
+            const unsigned head=lengths&65535U,tail=lengths>>16,rows=head+tail;
+            if(rows>c.bs)trap();
+            auto* sourceRows=order(64+host);
+            auto* dest=base+l.tx+uint64_t(host)*c.bs*H;
+            for(unsigned p=lane;p<rows;p+=lanes){
+                const unsigned slot=p<head?p:c.bs-1-(p-head);
+                const unsigned token=ReadGmBypassDCache(sourceRows+slot);
+                if(token>=c.bs)trap();
+                copyBytes(dest+uint64_t(p)*H,base+l.publish+uint64_t(token)*H,H);
+            }
+        }
+    }
     // The local, already-remapped TopK is published before the first input credit.
     // Lanes 16+ can work while lanes 0..15 own the metadata QPs. The two existing
     // metadata barriers publish the four orders first, then the packed TX rows.
     __aicore__ void prepareOutgoing(bool local) const {
         if(v<16)return;
         const unsigned lane=v-16;
-        if(local){
+        if(c.bs>=448){
+            if(local){
+                packOutputRows(lane,2*c.cores-16);
+                SetFlag<HardEvent::MTE3_S>(EVENT_ID0);WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+            }else if(lane<4){
+                auto* ids=(__gm__ int32_t*)(base+l.publish+c.bs*(H+4));
+                planOrder<true>(64+lane,lane,ids);
+                SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
+            }
+        }else if(local){
             packOutgoing(lane,2*c.cores-16);
         }else if(lane<4){
             auto* ids=(__gm__ int32_t*)(base+l.publish+c.bs*(H+4));

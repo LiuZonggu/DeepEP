@@ -19,6 +19,7 @@ if [[ -f "$sdk/deepep-sdk.json" ]]; then
 fi
 if [[ ${G64_RETURN_OVERLAP:-0} == 1 ]]; then flags+=(-DG64_RETURN_OVERLAP=1); fi
 src="$d/kernel.cpp"
+if [[ ${2:-} == --early-dispatch-replay ]]; then src="$d/early_dispatch_sim.cpp"; flags+=(-DG64_HARDWARE_REPLAY); fi
 if [[ ${2:-} == --activation-replay ]]; then src="$d/activation_replay.cpp"; fi
 if [[ ${2:-} == --combine-replay ]]; then src="$d/combine_replay.cpp"; fi
 if [[ ${2:-} == --fold-replay ]]; then src="$d/fold_replay.cpp"; fi

@@ -10,15 +10,16 @@
 #endif
 
 namespace G64 {
-__mix__(0,1) __global__ __aicore__ void earlyDispatchModel(GM_ADDR wire,GM_ADDR scratch,GM_ADDR logical,Shape c){
+__mix__(1,2) __global__ __aicore__ void earlyDispatchModel(GM_ADDR wire,GM_ADDR scratch,GM_ADDR logical,Shape c,
+                                                         unsigned groups){
 #ifdef __DAV_C310_VEC__
     InitSocState();
-    const unsigned modelLane=GetBlockIdx(),modelLanes=GetBlockNum();
+    const unsigned modelLane=GetBlockIdx(),modelLanes=2*groups;
     // Only publish, tx, inputMap and inputCount are accessed in these two stages.
-    // Rebase those regions into the model's small allocations. Leave source-rank
-    // route storage poisoned: before the receive side builds its plan it is invalid.
-    GatewayLayout gw(c);gw.publish=0;gw.tx=align(gw.packet(c.bs));
-    Layout work(c);work.inputMap=align(64*c.bs*K*4);work.inputCount=work.inputMap+align(68*c.bs*4);
+    // Rebase the regions into the fixture buffers. Only the locally published
+    // physical TopK is available when the outgoing order is built.
+    GatewayLayout gw(c);gw.publish=0;gw.tx=align(gw.packet(c.capacity));
+    Layout work(c);work.inputMap=0;work.inputCount=align(68*c.capacity*4);
     auto* ids=(__gm__ int32_t*)(wire+c.bs*(H+4));
     if(modelLane==0)Simt::VF_CALL<publishRoutes>(Simt::Dim3{T},(__gm__ int32_t*)logical,ids,c);
     PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();SyncAll<true>();
@@ -30,14 +31,19 @@ __mix__(0,1) __global__ __aicore__ void earlyDispatchModel(GM_ADDR wire,GM_ADDR 
         PipeBarrier<PIPE_ALL>();DataSyncBarrier<MemDsbT::DDR>();SyncAll<true>();
     }
 #endif
+    SyncAll<false>();
 }
 }
-#ifndef __NPU_DEVICE__
+// Same vector path at full production width for the one-NPU regression.
+extern "C" void g64_replay_early_dispatch(void* stream,uint8_t* wire,uint8_t* scratch,uint8_t* ids,G64::Shape c){
+    G64::earlyDispatchModel<<<c.cores,nullptr,stream>>>(wire,scratch,ids,c,c.cores);
+}
+#if !defined(__NPU_DEVICE__) && !defined(G64_HARDWARE_REPLAY)
 #define CHECK(x) do{int rc=(x);if(rc){std::fprintf(stderr,"%s: %d\n",#x,rc);return false;}}while(0)
 static bool checkBatch(aclrtStream stream,unsigned bs,unsigned rank){
     using namespace G64;
-    G64::Shape c{64,rank,bs,512,28,0,1,4,FlowNet|FlowMath|DeferredPut|EarlyDispatch};
-    const size_t tx=align(GatewayLayout::packet(bs)),map=align(64*bs*K*4),counts=map+align(68*bs*4);
+    G64::Shape c{64,rank,bs,bs,28,0,1,4,FlowNet|FlowMath|DeferredPut|EarlyDispatch};
+    const size_t tx=align(GatewayLayout::packet(bs)),counts=align(68*bs*4);
     constexpr uint8_t poison=0xa5;
     std::vector<uint8_t> wire(tx+4*size_t(bs)*H+64,poison);
     std::vector<int32_t> ids(bs*K,-1);
@@ -75,7 +81,7 @@ static bool checkBatch(aclrtStream stream,unsigned bs,unsigned rank){
     CHECK(aclrtMemcpy(w,wire.size(),wire.data(),wire.size(),ACL_MEMCPY_HOST_TO_DEVICE));
     CHECK(aclrtMemset(s,scratch,poison,scratch));
     CHECK(aclrtMemcpy(r,ids.size()*4,ids.data(),ids.size()*4,ACL_MEMCPY_HOST_TO_DEVICE));
-    earlyDispatchModel<<<4,nullptr,stream>>>((uint8_t*)w,(uint8_t*)s,(uint8_t*)r,c);
+    earlyDispatchModel<<<2,nullptr,stream>>>((uint8_t*)w,(uint8_t*)s,(uint8_t*)r,c,2);
     CHECK(aclrtSynchronizeStream(stream));
     CHECK(aclrtMemcpy(wire.data(),wire.size(),w,wire.size(),ACL_MEMCPY_DEVICE_TO_HOST));
     std::array<uint32_t,4> actual{};
