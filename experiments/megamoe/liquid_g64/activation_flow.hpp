@@ -19,7 +19,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void activation(__gm__ int32_t* do
     __gm__ float* channel,__gm__ float* xs,__gm__ float* smooth,__gm__ int8_t* out,__gm__ float* ys,
     unsigned nr,unsigned v,unsigned workers){
     unsigned tid=Simt::GetThreadIdx<0>(),lane=tid%32;
-    for(unsigned r=v*8+tid/32;r<nr;r+=workers*8){
+    for(unsigned r=v+(tid/32)*workers;r<nr;r+=workers*8){
         unsigned e=asc_ldcg(pairs+2*r+1); float vals[I/32],peak=0.f;
         for(unsigned j=0;j<I/32;++j){unsigned i=32*j+lane;
             float gate=bf((float(asc_ldcg(dots+r*DotStride+i))*channel[e*2*I+i])*xs[r]);

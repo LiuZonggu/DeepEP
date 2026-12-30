@@ -2,7 +2,7 @@
 # The same profile and output root must be used on all four EP64 hosts.
 set -euo pipefail
 d=$(cd "$(dirname "$0")" && pwd)
-profile=${1:?select baseline, frame, decode, weights, direct, get, compact, priority, overlap, tail, all, flow-early-dispatch, flow-net, flow-math, flow-full, send-immediate, send-deferred, send-suite, flow-suite or suite}
+profile=${1:?select baseline, frame, decode, weights, direct, get, compact, priority, overlap, tail, all, flow-safe, flow-early-dispatch, flow-net, flow-math, flow-full, send-immediate, send-deferred, send-suite, flow-suite or suite}
 out=${2:?supply a new output root}; shift 2
 if [[ "${NNODES:-4}" != 4 ]]; then echo "These gateway A/B profiles require four hosts" >&2;exit 2; fi
 : "${NODE_RANK:?0..3}" "${MASTER_ADDR:?}" "${MASTER_PORT:?}"
@@ -20,9 +20,11 @@ run_profile(){
         direct) export G64_DIRECT_RETURN=1 ;;
         get|compact|priority|overlap) export G64_INPUT_MODE="$name" ;;
         tail) export G64_RETURN_OVERLAP=1 ;;
-        all|flow-net|flow-math|flow-early-dispatch|flow-full|send-immediate|send-deferred)
+        all|flow-net|flow-math|flow-early-dispatch|flow-full|flow-safe|send-immediate|send-deferred)
             export G64_WEIGHT_FRAME=1 G64_SPLIT_DECODE=1 G64_DIRECT_RETURN=1 G64_INPUT_MODE=overlap G64_RETURN_OVERLAP=1 G64_DEFER_SEND="$requested_defer"
-            if [[ $name == send-immediate || $name == send-deferred ]]; then
+            if [[ $name == flow-safe ]]; then
+                export G64_PIPELINE=early-dispatch G64_NO_FLOW_MATH=1
+            elif [[ $name == send-immediate || $name == send-deferred ]]; then
                 export G64_PIPELINE=full
                 if [[ $name == send-immediate ]]; then export G64_DEFER_SEND=0;else export G64_DEFER_SEND=1;fi
             elif [[ $name != all ]]; then export G64_PIPELINE=${name#flow-}; fi ;;
