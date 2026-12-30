@@ -20,8 +20,14 @@ fi
 src="$d/kernel.cpp"
 if [[ ${2:-} == --combine-replay ]]; then src="$d/combine_replay.cpp"; fi
 if [[ ${2:-} == --fold-replay ]]; then src="$d/fold_replay.cpp"; fi
+extra=()
+if [[ ${2:-} == --intra-replay ]]; then
+    src="$d/intra_replay.cpp"
+    g++ -std=c++17 -O2 -fPIC -I"$a/include" -I"$sdk/include" -I"$sdk/src" -c "$d/intra_replay_host.cpp" -o "$o/intra_host.o"
+    extra+=("$o/intra_host.o")
+fi
 "$cc" "${flags[@]}" "${shflags[@]}" -c "$src" -o "$o/kernel.o"
 "$cc" "${flags[@]}" "${shflags[@]}" -c "$d/acceptance_kernels.cpp" -o "$o/cache.o"
 g++ -std=c++17 -O2 -fPIC -I"$a/include" -c "$d/clock_mailbox.cpp" -o "$o/window.o"
 g++ -std=c++17 -O2 -fPIC -I"$a/include" -I"$sdk/include" -I"$sdk/src" -c "$d/gateway_host.cpp" -o "$o/gateway.o"
-"$cc" -shared --cce-fatobj-link "$o/kernel.o" "$o/cache.o" "$o/window.o" "$o/gateway.o" -L"$libs" -Wl,-rpath,"$libs" -lshmem -L"$a/lib64" -lruntime -lascendcl -lhccl -lstdc++ -o "$o/libliquid_g64.so"
+"$cc" -shared --cce-fatobj-link "$o/kernel.o" "$o/cache.o" "$o/window.o" "$o/gateway.o" "${extra[@]}" -L"$libs" -Wl,-rpath,"$libs" -lshmem -L"$a/lib64" -lruntime -lascendcl -lhccl -lstdc++ -o "$o/libliquid_g64.so"
