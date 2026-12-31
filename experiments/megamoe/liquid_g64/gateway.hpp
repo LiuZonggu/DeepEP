@@ -80,12 +80,15 @@ struct Gateway {
         }
         return hosts;
     }
+    __aicore__ bool ownsLocalQueue() const {return v<16 && v!=c.rank%16;}
     template<bool Traced>
-    __aicore__ void finishPuts(const StageTrace<Traced>& tr) const {
+    __aicore__ void retireLocalQueue(const StageTrace<Traced>& tr,Stage stage) const {
+        tr.begin(stage);drainQueue(true,l.peer(2,c.rank,v));tr.end(stage);
+    }
+    template<bool Traced>
+    __aicore__ void finishPuts(const StageTrace<Traced>& tr,bool localRetired=false) const {
         // Every non-self QP posted at least its protocol commit, including empty payloads.
-        if(v<16 && v!=c.rank%16){
-            tr.begin(Stage::PutDrainUDMA);drainQueue(true,l.peer(2,c.rank,v));tr.end(Stage::PutDrainUDMA);
-        }
+        if(ownsLocalQueue() && !localRetired)retireLocalQueue(tr,Stage::PutDrainUDMA);
         if(v<4 && v!=c.rank/16){
             tr.begin(Stage::PutDrainRoCE);drainQueue(false,l.peer(3,c.rank,v));tr.end(Stage::PutDrainRoCE);
         }

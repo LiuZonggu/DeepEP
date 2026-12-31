@@ -179,6 +179,53 @@ def early_dispatch_lead(rank, events, by_stage):
     return lead
 
 
+def qp0_retirements(rank,events,bs,schedule):
+    """Audit each final QP0 completion against its own writer, Fold and final join."""
+    by_owner=defaultdict(dict)
+    watched={"ReturnUDMA","ReturnRoCE","FoldFirstWrite","FoldLastWrite","FoldDrain","WaitInputTailUDMA",
+             "PutDrainRoCE","PutDrainUDMA","FoldWaitQuietUDMA"}
+    for e in events:
+        a=e["args"];s=a["stage"]
+        if s not in watched or a["engine"]=="AIC":continue
+        v=2*a["group"]+int(a["engine"]=="AIV1")
+        if s in by_owner[v]:raise ValueError(f"Duplicate {s} for rank {rank} AIV{v}")
+        if s in ("PutDrainUDMA","FoldWaitQuietUDMA"):
+            if v>=16 or v==rank%16 or a["peer_rank"]!=16*(rank//16)+v or a["qp"]!=0:
+                raise ValueError(f"Incorrect QP0 owner for rank {rank} AIV{v}")
+        by_owner[v][s]=e
+    def end(e):return e["ts"]+e["dur"]
+    def ordered(*seq):return all(end(x)<=y["ts"]+1e-8 for x,y in zip(seq,seq[1:]))
+    rows=[]
+    for v in range(16):
+        if v==rank%16:continue
+        lane=by_owner[v];early=lane.get("FoldWaitQuietUDMA");late=lane.get("PutDrainUDMA")
+        if (early is None)==(late is None):raise ValueError(f"Expected exactly one QP0 quiet for rank {rank} AIV{v}")
+        completion=early or late
+        first,last,ack,join=(lane[s] for s in ("FoldFirstWrite","FoldLastWrite","WaitInputTailUDMA","FoldDrain"))
+        remote=lane.get("PutDrainRoCE");exit_ops=[ack];pending=missing=0
+        if (remote is not None)!=(v<4 and v!=rank//16) or ("ReturnRoCE" in lane)!=(v<4):
+            raise ValueError(f"QP1 ownership disagrees with QP0 trace on rank {rank} AIV{v}")
+        if early:
+            pending=early["args"]["pending_token_mask"];missing=early["args"]["missing_port_mask"]
+            count=(bs+55-v)//56
+            # At least one owned token was written, and some others still need an epoch.
+            if not (schedule&256 and 0<pending<(1<<count)-1 and 0<missing<256 and ordered(first,early,last)):
+                raise ValueError(f"Invalid Fold-wait quiet for rank {rank} AIV{v}")
+        else:exit_ops.append(late)
+        if remote:exit_ops.append(remote)
+        last_post=lane.get("ReturnRoCE",lane["ReturnUDMA"])
+        if not (ordered(lane["ReturnUDMA"],first) and ordered(last_post,first) and
+                ordered(last,join) and join["ts"]<=ack["ts"]+1e-8 and ordered(*exit_ops) and
+                end(exit_ops[-1])<=end(join)+1e-8):
+            raise ValueError(f"QP0 retirement order disagrees with tail/ACK/exit on rank {rank} AIV{v}")
+        rows.append(dict(rank=rank,aiv=v,peer=16*(rank//16)+v,position="fold_wait" if early else "exit",
+            missing_port_mask=missing,pending_token_mask=pending,last_local_post_us=end(last_post),
+            first_write_end_us=end(first),quiet_begin_us=completion["ts"],quiet_end_us=end(completion),
+            quiet_us=completion["dur"],last_write_begin_us=last["ts"],last_write_end_us=end(last),
+            ack_end_us=end(ack),roce_quiet_end_us=end(remote) if remote else None,join_end_us=end(join)))
+    return rows
+
+
 def rank_trace(rank,events,bs,links,hosts,direct=None,inputs=None,schedule=0,segments=None,early_tail=None):
     groups=defaultdict(list); by_stage={}
     cube=[]; net=[]; peer_wait=[]; barrier=[]; cube_tail=[]; early_net=[]; early_tail_net=[]; first_combine=[]; tail_combine=[]
@@ -256,6 +303,8 @@ def rank_trace(rank,events,bs,links,hosts,direct=None,inputs=None,schedule=0,seg
         posted=bool(schedule&8 and (stage in ("DispatchRoCE","InputTailRoCE","InputMetaRoCE","InputMetaUDMA","ReturnUDMA","ReturnRoCE")
                                        or (stage=="DispatchUDMA" and inputs is None)))
         final=by_stage.get(("PutDrain"+a["transport"],peer)) if schedule&8 and stage in ("ReturnUDMA","ReturnRoCE") else None
+        if schedule&256 and stage=="ReturnUDMA":
+            final=by_stage.get(("FoldWaitQuietUDMA",peer),final)
         if schedule&8 and stage in ("ReturnUDMA","ReturnRoCE") and final is None:
             raise ValueError(f"Missing final {a['transport']} drain by issuing rank {rank}, peer {peer}")
         if final and (final["args"]["engine"],final["args"]["group"])!=(a["engine"],a["group"]):
@@ -370,7 +419,9 @@ def write_case(folder,result):
     halves=([phys[:32],phys[32:]] if wave else [phys])
     slotloads=[np.bincount(x.ravel(),minlength=64*P).reshape(64,P) for x in halves]
     ranks=[]; stages=[]; transfers=[]
+    quiet_rows=[]
     for rank,p in enumerate(details):
+        if schedule&64:quiet_rows.extend(qp0_retirements(rank,grouped[rank],bs,schedule))
         st,tr,t=rank_trace(rank,grouped[rank],bs,links,hosts,direct,inputs,schedule,segments,early_tail)
         expected=36+18*(int(mode>0)+int(mode>=3))
         if len(tr)!=expected:raise ValueError(f"EP64 rank {rank}: expected {expected} non-self gateway phases, got {len(tr)}")
@@ -390,6 +441,10 @@ def write_case(folder,result):
     write_table(folder/"ranks.csv",ranks)
     write_table(folder/"stages.csv",stages)
     write_table(folder/"links.csv",transfers)
+    if quiet_rows:
+        write_table(folder/"qp0_retirements.csv",quiet_rows)
+        result["qp0_quiet_counts"]={position:sum(row["position"]==position for row in quiet_rows)
+                                   for position in ("fold_wait","exit")}
     bulk=lambda transport:sum(row["数据请求B(设备)"] for row in transfers if row["传输"]==transport)
     byte_ok=all(x["数据请求B(设备)"]==x["数据请求B(推导)"] and x["本机源预取GET字节"]==x["本机源预取推导B"] for x in transfers)
     if segments is not None:

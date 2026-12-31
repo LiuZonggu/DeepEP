@@ -9,7 +9,7 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 import torch_npu
-from runtime import Plan,E,H,I,with_replica,prepare_projections,EARLY_FOLD,SEGMENTED_RETURN,EARLY_TAIL_PUT
+from runtime import Plan,E,H,I,with_replica,prepare_projections,EARLY_FOLD,SEGMENTED_RETURN,EARLY_TAIL_PUT,FOLD_WAIT_QUIET
 from routes import TARGET,generate,measure
 from check import make_pack,all_inputs,expected
 
@@ -135,7 +135,10 @@ def run(args):
         nodes=[None]*w
         dist.all_gather_object(nodes,node_info(args.library) if rank%16==0 else None)
     arms=[(None,plan.schedule)]
-    if args.early_tail_ab:
+    if args.fold_quiet_ab:
+        base=(plan.schedule|EARLY_FOLD|SEGMENTED_RETURN|EARLY_TAIL_PUT)&~FOLD_WAIT_QUIET
+        arms=[("A",base),("B",base|FOLD_WAIT_QUIET)]
+    elif args.early_tail_ab:
         base=(plan.schedule|EARLY_FOLD|SEGMENTED_RETURN)&~EARLY_TAIL_PUT
         arms=[("A",base),("B",base|EARLY_TAIL_PUT)]
     elif args.return_segment_ab:
@@ -155,11 +158,13 @@ def run(args):
             settings["G64_EARLY_FOLD"]="1" if sched&EARLY_FOLD else "0"
             settings["G64_RETURN_SEGMENTS"]="2" if sched&SEGMENTED_RETURN else "1"
             settings["G64_EARLY_TAIL_PUT"]="1" if sched&EARLY_TAIL_PUT else "0"
+            settings["G64_FOLD_WAIT_QUIET"]="1" if sched&FOLD_WAIT_QUIET else "0"
             manifest=dict(nodes=[n for n in nodes if n],bs=args.bs,loads=args.loads,ep=w,direct_return=plan.direct_return,input_mode=plan.input_mode,schedule=sched,
                 H=H,I=I,topk=8,cores=plan.cores,defer_send=bool(sched&8),accuracy_only=args.accuracy_only,pmu_requested=args.pmu,
                 ab=args.ab,capacity=capacity,stage_check=args.stage_check,chunks=getattr(plan,"chunks",0),fold_ab=args.fold_ab,fold_arm=name if args.fold_ab else None,
                 return_segment_ab=args.return_segment_ab,arm_order=[arm for arm,_ in arms],return_segments=int(settings["G64_RETURN_SEGMENTS"]),
                 early_tail_ab=args.early_tail_ab,early_tail_put=bool(sched&EARLY_TAIL_PUT),
+                fold_quiet_ab=args.fold_quiet_ab,fold_wait_quiet=bool(sched&FOLD_WAIT_QUIET),
                 early_fold=bool(sched&EARLY_FOLD),settings=settings,
                 calls_per_replay=0 if args.accuracy_only else 6,retained_calls=[] if args.accuracy_only else [4,5,6],routes=str(args.routes) if args.routes else "synthetic:20261229")
             (d/"run_manifest.json").write_text(json.dumps(manifest,indent=2))
@@ -189,7 +194,7 @@ def run(args):
             dist.barrier()
             if rank==0:print(f"Golden ready: BS{bs} {name}",flush=True)
             addresses=None
-            saved_probs=probs.clone() if args.return_segment_ab or args.early_tail_ab else None
+            saved_probs=probs.clone() if args.return_segment_ab or args.early_tail_ab or args.fold_quiet_ab else None
             for arm_name,sched in arms:
                 key=arm_name or ""; d=arm_dirs[key]
                 forward=plan.prepare(x,s,idx,probs,w1,w2,smooth,y,schedule=sched,projections=projections)
@@ -251,6 +256,7 @@ def run(args):
                 if saved_probs is not None:
                     result["previous_epoch_matches"]=all(p["previous_epoch_zero_output"] for p in details)
                 if args.early_tail_ab or sched&EARLY_TAIL_PUT:result["early_tail_put"]=bool(sched&EARLY_TAIL_PUT)
+                if args.fold_quiet_ab or sched&FOLD_WAIT_QUIET:result["fold_wait_quiet"]=bool(sched&FOLD_WAIT_QUIET)
                 if not args.accuracy_only:
                     times=[max(p["us"][j] for p in details) for j in range(6)]
                     result.update(max_rank_us=times,mean_us=sum(times[3:])/3)
@@ -315,6 +321,7 @@ if __name__=='__main__':
     pair.add_argument('--fold-ab',action='store_true',help='Run paired A/B in one process/Plan/stream: A disables EarlyFold, B enables it, outputs under A/ and B/')
     pair.add_argument('--return-segment-ab',action='store_true',help='Keep EarlyFold on; compare whole vs two consecutive source-token return segments in one Plan')
     pair.add_argument('--early-tail-ab',action='store_true',help='Keep two return segments; B posts ready first-wave tail rows during CombineTail')
+    pair.add_argument('--fold-quiet-ab',action='store_true',help='Keep early-tail two-segment returns; B retires QP0 in a Fold wait after its first ready batch')
     p.add_argument('--routes',type=Path);p.add_argument('--accuracy-only',action='store_true')
     p.add_argument('--pmu',choices=['PipeUtilization','Memory','L2Cache'],help="One native PMU group on EP64 diagnostic replay only")
     p.add_argument("--stage-check",action="store_true",help="Compare completed replay scratch against an independent stage golden; use with --accuracy-only")
@@ -322,10 +329,10 @@ if __name__=='__main__':
     a=p.parse_args()
     if a.capacity is not None and not max(a.bs)<=a.capacity<=512:
         p.error("--capacity must cover every selected BS and be at most 512")
-    if (a.fold_ab or a.return_segment_ab or a.early_tail_ab) and int(os.environ.get('WORLD_SIZE',0))!=64:
+    if (a.fold_ab or a.return_segment_ab or a.early_tail_ab or a.fold_quiet_ab) and int(os.environ.get('WORLD_SIZE',0))!=64:
         p.error('Paired return experiments require EP64')
     if a.return_segment_ab and min(a.bs)<60:p.error('--return-segment-ab requires BS >= 60')
-    if a.early_tail_ab and min(a.bs)<448:p.error('--early-tail-ab requires BS448 or BS512')
+    if (a.early_tail_ab or a.fold_quiet_ab) and min(a.bs)<448:p.error('Early-tail paired schedules require BS448 or BS512')
     if a.stage_check and (not a.accuracy_only or int(os.environ.get("WORLD_SIZE",0))!=64):
         p.error("--stage-check requires --accuracy-only and EP64")
     if a.pmu and (a.accuracy_only or int(os.environ['WORLD_SIZE'])!=64):

@@ -237,6 +237,31 @@ class Optimization(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"outside post-to-drain"):
             rank_trace(0,events,4,links,hosts,schedule=8)
 
+    def test_qp0_quiet_once_in_wait_or_after_ack(self):
+        from optimization import qp0_retirements
+        def event(stage,v,start,stop,**fields):
+            return dict(ts=start,dur=stop-start,args=dict(stage=stage,group=v//2,
+                        engine="AIV1" if v%2 else "AIV0",**fields))
+        events=[]
+        for v in range(1,16):  # rank 0's unique non-self QP0 owners
+            events.extend((event("ReturnUDMA",v,1,2),event("FoldFirstWrite",v,6,7),
+                           event("FoldLastWrite",v,20,22),event("FoldDrain",v,22,40),
+                           event("WaitInputTailUDMA",v,23,24)))
+            if v<4:
+                events.extend((event("ReturnRoCE",v,3,4),event("PutDrainRoCE",v,31,32)))
+            if v!=14:events.append(event("PutDrainUDMA",v,25,29,peer_rank=v,qp=0))
+        early=event("FoldWaitQuietUDMA",14,12,17,peer_rank=14,qp=0,missing_port_mask=32,pending_token_mask=0xfc)
+        late=event("PutDrainUDMA",14,25,29,peer_rank=14,qp=0)
+        rows=qp0_retirements(0,events+[early],448,505)
+        self.assertEqual((len(rows),sum(r["position"]=="fold_wait" for r in rows)),(15,1))
+        self.assertTrue(all(r["position"]=="exit" for r in qp0_retirements(0,events+[late],448,505)))
+        for malformed in ([],[early,late],[early,early]):
+            with self.assertRaises(ValueError):qp0_retirements(0,events+malformed,448,505)
+        with self.assertRaisesRegex(ValueError,"Fold-wait quiet"):qp0_retirements(0,events+[early],448,249)
+        for change in (dict(ts=4),dict(dur=12),dict(args={**early["args"],"pending_token_mask":0xff}),
+                       dict(args={**early["args"],"peer_rank":13})):
+            with self.assertRaises(ValueError):qp0_retirements(0,events+[{**early,**change}],448,505)
+
     def test_one_case_tables_and_independent_replays(self):
         bs=4
         with tempfile.TemporaryDirectory() as d:

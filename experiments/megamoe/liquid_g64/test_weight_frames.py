@@ -21,6 +21,12 @@ class WeightFrame(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"two-wave"):
                 check_return_schedule(sched,64,bs,True,4,wave=wave)
 
+    def test_fold_wait_quiet_requires_a_segmented_return(self):
+        check_return_schedule(505,64,448,True,4,wave=True)
+        check_return_schedule(121|256,64,60,True,4)
+        with self.assertRaisesRegex(ValueError,"Fold-wait"):
+            check_return_schedule(57|256,64,448,True,4,wave=True)
+
     def test_records_and_fallback(self):
         gen=torch.Generator().manual_seed(628)
         w=torch.randint(256,(2,3,4,256,32),dtype=torch.uint8,generator=gen)

@@ -8,7 +8,7 @@ import torch.distributed as dist
 from routes import E
 
 H, I, K = 4096, 1536, 8
-EARLY_FOLD, SEGMENTED_RETURN, EARLY_TAIL_PUT = 32, 64, 128
+EARLY_FOLD, SEGMENTED_RETURN, EARLY_TAIL_PUT, FOLD_WAIT_QUIET = 32, 64, 128, 256
 
 
 class Shape(C.Structure):
@@ -62,6 +62,8 @@ def check_return_schedule(schedule,world,bs,direct,input_mode,*,wave=False):
             raise ValueError("Two return segments require EP64, BS >= 60, direct return, overlap inputs, FlowNet, deferred PUT and EarlyFold")
     if schedule&EARLY_TAIL_PUT and (not schedule&SEGMENTED_RETURN or not wave):
         raise ValueError("Early tail PUT requires two return segments and an active two-wave FC2 kernel (BS >= 448, 32 chunks, overlap build)")
+    if schedule&FOLD_WAIT_QUIET and not schedule&SEGMENTED_RETURN:
+        raise ValueError("Fold-wait quiet requires segmented EP64 returns with EarlyFold")
 
 
 class Plan:
@@ -102,6 +104,7 @@ class Plan:
         if segments not in ("1","2"):raise ValueError("G64_RETURN_SEGMENTS must be 1 or 2")
         if segments=="2":self.schedule|=SEGMENTED_RETURN
         if os.getenv("G64_EARLY_TAIL_PUT","0")=="1":self.schedule|=EARLY_TAIL_PUT
+        if os.getenv("G64_FOLD_WAIT_QUIET","0")=="1":self.schedule|=FOLD_WAIT_QUIET
         if self.schedule&1 and self.input_mode!=4:raise ValueError("Network pipelining requires G64_INPUT_MODE=overlap")
         chunk_env=os.getenv("G64_CHUNKS","0").strip()
         self.chunks=int(chunk_env) if chunk_env else 0
@@ -161,6 +164,11 @@ class Plan:
     def check_schedule(self,bs,schedule):
         wave=bool(schedule&EARLY_TAIL_PUT and self.return_wave is not None and self.return_wave(self.shape(bs)))
         check_return_schedule(schedule,self.world,bs,self.direct_return,self.input_mode,wave=wave)
+        if schedule&FOLD_WAIT_QUIET:
+            # Ordinary and diagnostic kernels are linked from the same TU.
+            self.lib.g64_trace_stages.restype=C.c_char_p
+            if b"FoldWaitQuietUDMA" not in self.lib.g64_trace_stages().split():
+                raise ValueError("Rebuild the G64 library with FoldWaitQuiet support")
 
     def prepare(self,x,scale,ids,probs,w1,w2,smooth,y,stamps=None,schedule=None,*,projections=None):
         bs=x.size(0)

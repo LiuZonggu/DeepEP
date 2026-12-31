@@ -458,9 +458,10 @@ __aicore__ inline void directDirectory(const Gateway& gw,__gm__ int32_t* ids,__g
     trace.end(Stage::DirectDirectory);
 }
 // Each AIV owns tokens v, v+workers, ...; no all-AIV join is needed to read a committed segment.
-template<bool Segmented,bool Traced>
-__aicore__ inline void foldReady(const Gateway& gw,unsigned epoch,__gm__ int32_t* localIds,GM_ADDR y,
+template<bool Segmented,bool QuietDuringWait=false,bool Traced,class Gate>
+__aicore__ inline bool foldReady(const Gate& gw,unsigned epoch,__gm__ int32_t* localIds,GM_ADDR y,
                                  const StageTrace<Traced>& trace){
+    static_assert(!QuietDuringWait || Segmented);
     const Shape c=gw.c;const unsigned v=gw.v,workers=2*c.cores,stride=gw.l.packedStride;
     GM_ADDR returns=gw.base+gw.l.returns;
     // With two segments, bits 0..3 track head host commits and bits
@@ -469,6 +470,7 @@ __aicore__ inline void foldReady(const Gateway& gw,unsigned epoch,__gm__ int32_t
     constexpr unsigned maxFoldTokens=(512+2*28-1)/(2*28);
     unsigned need[maxFoldTokens],tokOf[maxFoldTokens],nt=0,unionMask=0;
     unsigned rowCounts[2]={},written[2]={};
+    bool localRetired=false;
     trace.begin(Stage::SendFoldPlan);
     for(unsigned t=v;t<c.bs;t+=workers){
         unsigned mask=0;
@@ -484,6 +486,7 @@ __aicore__ inline void foldReady(const Gateway& gw,unsigned epoch,__gm__ int32_t
     if(nt){
         unsigned acquired=0,polled=0,pending=(1U<<nt)-1U,early=0,pollCursor=0;
         bool firstWrite=true;
+        unsigned missedPorts=0;
         const auto foldStart=GetSystemCycle();
         while(pending){
             if(GetSystemCycle()-foldStart>60000000000ULL)trap();
@@ -507,7 +510,24 @@ __aicore__ inline void foldReady(const Gateway& gw,unsigned epoch,__gm__ int32_t
             if(newly)DataSyncBarrier<MemDsbT::DDR>();
             unsigned ready=0;
             for(unsigned k=0;k<nt;++k)if((pending&(1U<<k)) && !(need[k]&~acquired))ready|=1U<<k;
-            if(!ready)continue;
+            if(!ready){
+                if constexpr(QuietDuringWait){
+                    if(!firstWrite && !localRetired && gw.ownsLocalQueue()){
+                        // Retire once, after a full unsuccessful sweep since the last
+                        // acquisition/write. Polls above are the ordinary Fold loads.
+                        const unsigned missing=unionMask&~acquired;
+                        if(newly)missedPorts=0;
+                        else if(port<ports)missedPorts|=1U<<port;
+                        if(missing && (missedPorts&missing)==missing){
+                            gw.retireLocalQueue(trace,Stage::FoldWaitQuietUDMA);
+                            trace.bytes(Stage::FoldWaitQuietUDMA,(missing<<16)|pending);
+                            localRetired=true;
+                        }
+                    }
+                }
+                continue;
+            }
+            if constexpr(QuietDuringWait)missedPorts=0;
             const bool last=(pending&~ready)==0;
             if(firstWrite)trace.begin(Stage::FoldFirstWrite);
             if(last)trace.begin(Stage::FoldLastWrite);
@@ -530,6 +550,7 @@ __aicore__ inline void foldReady(const Gateway& gw,unsigned epoch,__gm__ int32_t
         trace.bytes(Stage::FoldSplit,(early<<16)|nt);
         trace.end(Stage::FoldSplit);
     }
+    return localRetired;
 }
 #endif
 // Source-ordered routing chunks split every expert bucket at the same source-rank boundary.
@@ -800,9 +821,11 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
     trace.begin(Stage::FoldBF16);
     auto* returns=wire+(Network?gw.l.returns:l.returns);
     const unsigned stride=Network?gw.l.packedStride:c.capacity*(H+64);
+    bool localRetired=false;
     if constexpr(Network){
         if(tokenFold){
-            if(c.schedule&SegmentedReturn)foldReady<true>(gw,epoch,localIds,y,trace);
+            if(c.schedule&FoldWaitQuiet)localRetired=foldReady<true,true>(gw,epoch,localIds,y,trace);
+            else if(c.schedule&SegmentedReturn)foldReady<true>(gw,epoch,localIds,y,trace);
             else foldReady<false>(gw,epoch,localIds,y,trace);
         }else if constexpr(Chunks==1){
             // The old small-BS Fold distributes columns over all rows. The deferred reader
@@ -820,7 +843,9 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
     if constexpr(Network)if(c.schedule&DeferredPut){
         trace.bytes(Stage::FoldBF16,((c.bs+workers-1-v)/workers)<<16);
         trace.begin(Stage::FoldDrain);
-        gw.acquireReturn(epoch,trace);input.finishReads(epoch,trace);gw.finishPuts(trace);SyncAll<true>();
+        // ACK and the QP1 drain still precede slot reuse. There are no QP0
+        // submissions between the segmented return's tail commit and this join.
+        gw.acquireReturn(epoch,trace);input.finishReads(epoch,trace);gw.finishPuts(trace,localRetired);SyncAll<true>();
         trace.end(Stage::FoldDrain);
     }
 #endif
@@ -845,6 +870,7 @@ static void g64_launch(void* stream,uint8_t** p,G64::Shape c,uint8_t* stamps){
     constexpr unsigned required=G64::FlowNet|G64::DeferredPut|G64::EarlyFold;
     if(!Network || c.bs<60 || !c.directReturn || c.inputMode!=4 || (c.schedule&required)!=required)
         c.schedule&=~G64::SegmentedReturn;
+    if(!(c.schedule&G64::SegmentedReturn))c.schedule&=~G64::FoldWaitQuiet;
     const bool wave=g64_return_wave(c);
     if(!(c.schedule&G64::SegmentedReturn) || !wave)c.schedule&=~G64::EarlyTailPut;
     unsigned chunks=c.chunks?c.chunks:(c.bs<=10?8U:32U);

@@ -61,12 +61,13 @@ def describe(stage, rank, lane, selective=False, schedule=0):
         if not sub or not 0<=v<16 or v==rank%16:raise ValueError("Invalid local-source GET lane")
         return ("首段" if stage=="LocalHeadGet" else "后段")+" · 本机源 GET 提交","UDMA",{
             "peer_rank":16*(rank//16)+v,"qp":0,"transport":"UDMA"}
-    if stage in ("PutDrainUDMA","PutDrainRoCE","InputCreditPost"):
-        local=stage=="PutDrainUDMA";v=group*2+sub-1
+    if stage in ("PutDrainUDMA","FoldWaitQuietUDMA","PutDrainRoCE","InputCreditPost"):
+        local=stage in ("PutDrainUDMA","FoldWaitQuietUDMA");v=group*2+sub-1
         peer=rank//16*16+v if local else v*16+rank%16
         if not sub or not 0<=v<(16 if local else 4) or peer==rank:raise ValueError("Invalid send-owner lane")
         if stage=="InputCreditPost":return "投递下一代输入信用","RoCE",{"peer_rank":peer,"qp":1,"transport":"RoCE"}
-        return "同一 owner 的最终队列回收","等待本地队列",{"peer_rank":peer,"qp":0 if local else 1,"transport":"UDMA" if local else "RoCE"}
+        label="Fold 等回包时回收 QP0" if stage=="FoldWaitQuietUDMA" else "同一 owner 的最终队列回收"
+        return label,"等待本地队列",{"peer_rank":peer,"qp":0 if local else 1,"transport":"UDMA" if local else "RoCE"}
     if stage=="InputNetDrain":
         host=group*2+sub-1
         if not sub or not 0<=host<4 or host==rank//16:raise ValueError("Invalid RoCE drain lane")
@@ -117,6 +118,14 @@ def write_trace(folder, names, stamps, clocks, *, bs, load, cycles_per_us, refer
     direct="DirectDirectory" in names and valid[:,:,names.index("DirectDirectory")].any()
     skip=(set() if wave else WAVE_STAGES) | ({"PackReturn","ReturnDirectory"} if direct else {"DirectDirectory"})
     def present(s):return s in names and valid[:,:,names.index(s)].any()
+    # Either position may have zero hits on a rank. Per-QP coverage and
+    # causality for both positions are checked from this replay in write_case.
+    skip.add("FoldWaitQuietUDMA")
+    if schedule&256:
+        if "FoldWaitQuietUDMA" not in names or not schedule&64:raise ValueError("Missing segmented Fold quiet trace ABI")
+        skip.add("PutDrainUDMA")
+    elif present("FoldWaitQuietUDMA"):
+        raise ValueError("Unexpected Fold-wait quiet in the control schedule")
     tail_prepost="ReturnUDMATailFirst"
     if schedule&128:
         lanes=[3*(v//2)+1+v%2 for v in range(16)]
@@ -203,6 +212,8 @@ def write_trace(folder, names, stamps, clocks, *, bs, load, cycles_per_us, refer
                 if stage.startswith(("FoldHost","FoldHeadHost")) or stage in ("GatewayHeadReady","GatewayTailReady"):
                     extra["epoch"]=int(data_bytes)
                 if stage in ("FoldHeadWrites","FoldTailWrites"):extra["tokens_done"]=data_bytes
+                if stage=="FoldWaitQuietUDMA":
+                    extra.update(missing_port_mask=data_bytes>>16,pending_token_mask=data_bytes&65535)
                 if stage=="FoldSplit":
                     extra["early_tokens"]=int(data_bytes)>>16
                     extra["total_tokens"]=int(data_bytes)&65535

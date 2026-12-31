@@ -14,7 +14,7 @@ class PipelineTrace(unittest.TestCase):
     def test_segment_trace_decodes_payload_counts_and_both_host_commits(self):
         names=["RoutedFC1","FC2","DirectDirectory","FoldBF16","FoldHeadWrites","FoldTailWrites",
                "ReturnUDMAHead","ReturnUDMA","GatewayHeadReady","GatewayTailReady","ReturnRoCEHead","ReturnRoCE",
-               "FoldHeadHost0","FoldHost0"]
+               "FoldHeadHost0","FoldHost0","FoldWaitQuietUDMA"]
         stamps=np.zeros((1,84,len(names),3),np.int64)
         def stamp(lane,stage,words=0):
             i=names.index(stage);stamps[0,lane,i]=(120+2*i,121+2*i,words)
@@ -43,6 +43,17 @@ class PipelineTrace(unittest.TestCase):
                 self.assertEqual([(r["segment"],r["epoch"]) for r in csv.DictReader(f)],[("0","7"),("1","7")])
             stamps[0,1,names.index("FoldHeadWrites"),2]=0
             with self.assertRaisesRegex(ValueError,"coverage"):write_trace(folder,names,stamps,clocks,**args)
+            stamp(1,"FoldHeadWrites",1)
+            q=names.index("FoldWaitQuietUDMA")
+            stamp(2,"FoldWaitQuietUDMA",(32<<16)|2)
+            with self.assertRaisesRegex(ValueError,"control schedule"):write_trace(folder,names,stamps,clocks,**args)
+            args["schedule"]|=256
+            write_trace(folder,names,stamps,clocks,**args)
+            events=json.loads((Path(folder)/"pipeline.json").read_text())["traceEvents"]
+            rec=next(e["args"] for e in events if e["args"].get("stage")=="FoldWaitQuietUDMA")
+            self.assertEqual((rec["qp"],rec["peer_rank"],rec["missing_port_mask"],rec["pending_token_mask"]),(0,1,32,2))
+            stamps[0,2,q]=0
+            write_trace(folder,names,stamps,clocks,**args)  # all owners may take the exit path
 
     def test_early_tail_prepost_checks_lane_coverage_and_order_in_both_arms(self):
         names=["FC2","RoutedFC1","FC2Tail","ReturnUDMAFirst","ReturnUDMATailFirst","ReturnUDMAHead",
