@@ -8,7 +8,7 @@ import torch.distributed as dist
 from routes import E
 
 H, I, K = 4096, 1536, 8
-EARLY_FOLD, SEGMENTED_RETURN = 32, 64
+EARLY_FOLD, SEGMENTED_RETURN, EARLY_TAIL_PUT = 32, 64, 128
 
 
 class Shape(C.Structure):
@@ -55,11 +55,13 @@ def prepare_projections(w1,w2):
     return projection_weights(w1,framed,split),projection_weights(w2,framed,split)
 
 
-def check_return_schedule(schedule,world,bs,direct,input_mode):
+def check_return_schedule(schedule,world,bs,direct,input_mode,*,wave=False):
     if schedule&SEGMENTED_RETURN:
         required=1|8|EARLY_FOLD
         if world!=64 or bs<60 or not direct or input_mode!=4 or schedule&required!=required:
             raise ValueError("Two return segments require EP64, BS >= 60, direct return, overlap inputs, FlowNet, deferred PUT and EarlyFold")
+    if schedule&EARLY_TAIL_PUT and (not schedule&SEGMENTED_RETURN or not wave):
+        raise ValueError("Early tail PUT requires two return segments and an active two-wave FC2 kernel (BS >= 448, 32 chunks, overlap build)")
 
 
 class Plan:
@@ -76,6 +78,10 @@ class Plan:
         self.lib.g64_window_create.argtypes=[C.c_char_p,C.c_uint32,C.c_uint32,C.POINTER(C.c_uint64),C.c_uint64]
         self.lib.g64_forward.argtypes=[C.c_void_p,C.POINTER(C.c_void_p),Shape]
         self.lib.g64_forward.restype=None
+        self.return_wave=getattr(self.lib,"g64_return_wave",None)
+        if self.return_wave is not None:
+            self.return_wave.argtypes=[Shape]
+            self.return_wave.restype=C.c_uint32
         wire,scratch=C.c_uint64(),C.c_uint64()
         self.lib.g64_sizes(self.shape(capacity),C.byref(wire),C.byref(scratch))
         self.scratch=torch.empty(scratch.value,dtype=torch.uint8,device=self.device)
@@ -95,6 +101,7 @@ class Plan:
         segments=os.getenv("G64_RETURN_SEGMENTS","1")
         if segments not in ("1","2"):raise ValueError("G64_RETURN_SEGMENTS must be 1 or 2")
         if segments=="2":self.schedule|=SEGMENTED_RETURN
+        if os.getenv("G64_EARLY_TAIL_PUT","0")=="1":self.schedule|=EARLY_TAIL_PUT
         if self.schedule&1 and self.input_mode!=4:raise ValueError("Network pipelining requires G64_INPUT_MODE=overlap")
         chunk_env=os.getenv("G64_CHUNKS","0").strip()
         self.chunks=int(chunk_env) if chunk_env else 0
@@ -151,6 +158,10 @@ class Plan:
         shape.chunks=getattr(self,"chunks",0)
         return shape
 
+    def check_schedule(self,bs,schedule):
+        wave=bool(schedule&EARLY_TAIL_PUT and self.return_wave is not None and self.return_wave(self.shape(bs)))
+        check_return_schedule(schedule,self.world,bs,self.direct_return,self.input_mode,wave=wave)
+
     def prepare(self,x,scale,ids,probs,w1,w2,smooth,y,stamps=None,schedule=None,*,projections=None):
         bs=x.size(0)
         if not 1<=bs<=self.capacity:
@@ -174,7 +185,7 @@ class Plan:
         shape.direct_return=self.direct_return
         shape.input_mode=self.input_mode
         shape.schedule=self.schedule if schedule is None else schedule
-        check_return_schedule(shape.schedule,self.world,bs,self.direct_return,self.input_mode)
+        self.check_schedule(bs,shape.schedule)
         if stamps is not None:
             if self.world!=64:raise ValueError("Gateway pipeline tracing requires EP64")
             self.lib.g64_trace_stages.restype=C.c_char_p

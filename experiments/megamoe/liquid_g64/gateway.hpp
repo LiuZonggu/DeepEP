@@ -112,6 +112,16 @@ struct Gateway {
         trace.end(Stage::ReturnUDMAFirst);
         if(c.schedule&SegmentedReturn)trace.transfer(Stage::ReturnUDMAFirst,bytes,puts);
         else trace.bytes(Stage::ReturnUDMAFirst,bytes);
+        if(c.schedule&EarlyTailPut){
+            // WaitFC2Tail already published both token halves of source hosts
+            // 0 and 1. Only those rows may be read while CombineTail writes 2 and 3.
+            trace.begin(Stage::ReturnUDMATailFirst);
+            unsigned tailBytes=0,tailPuts=0;
+            for(unsigned h=0;h<l.prepostedHosts(2,false,c.schedule);++h)
+                tailBytes+=putLive(map,peer,h,l.tokenCut(c.bs),c.bs,Traced?&tailPuts:nullptr);
+            trace.end(Stage::ReturnUDMATailFirst);
+            trace.transfer(Stage::ReturnUDMATailFirst,tailBytes,tailPuts);
+        }
     }
     // All Combine writers join before entering. The first RoCE PUT includes
     // the immutable full directory; only the rows covered by its epoch may be
@@ -130,7 +140,7 @@ struct Gateway {
             trace.begin(local);
             unsigned bytes=0,puts=0;
             if(v!=localLane){
-                for(unsigned h=head?earlyHosts:0;h<4;++h)
+                for(unsigned h=l.prepostedHosts(earlyHosts,head,c.schedule);h<4;++h)
                     bytes+=putLive(map,gateway,h,head?0:cut,head?cut:c.bs,Traced?&puts:nullptr);
                 postEpoch(true,base+l.localReturnCommit(localLane,head),gateway);
             }

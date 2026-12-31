@@ -13,7 +13,7 @@ inline int physicalId(int logical,unsigned source,unsigned world){
     return (unsigned(logical)/E)*P+unsigned(logical)%E;
 }
 enum Schedule : unsigned { FlowNet=1U, FlowMath=2U, DeferredPut=8U, EarlyDispatch=16U, EarlyFold=32U,
-                           SegmentedReturn=64U };
+                           SegmentedReturn=64U, EarlyTailPut=128U };
 struct Shape { uint32_t world, rank, bs, capacity, cores, weights, directReturn, inputMode, schedule, chunks; };
 #ifdef __NPU_DEVICE__
 #define G64_HD __aicore__ inline
@@ -59,6 +59,11 @@ struct GatewayLayout {
         return flags+(3*16+h)*flagStride+(head?flagStride/2:0);
     }
     G64_HD static unsigned tokenCut(unsigned bs){return (bs+1)/2;}
+    // Completed source hosts form a prefix of the FC2 wave. Their payloads
+    // are issued before the CombineTail join; the segment commit stays after it.
+    G64_HD static unsigned prepostedHosts(unsigned waveHosts,bool head,unsigned schedule){
+        return (head || (schedule&EarlyTailPut))?waveHosts:0;
+    }
     struct Transfer { uint64_t src,dst; unsigned len; };
     G64_HD Transfer returnPart(unsigned rank,unsigned host,unsigned headRows,unsigned totalRows,bool head) const {
         const unsigned split=header+headRows*(H+64);

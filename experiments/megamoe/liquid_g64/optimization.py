@@ -52,7 +52,7 @@ def link_load(stage,rank,peer,bs,links,hosts):
     return live,live,align((bs+1)*4)+record*live,1
 
 
-def direct_return_counts(ids):
+def direct_return_counts(ids,source_rows=range(64)):
     dst=physical_ids(ids)//P
     counts=np.zeros((64,64),dtype=np.int64)
     for host in range(4):
@@ -60,12 +60,21 @@ def direct_return_counts(ids):
         contributes=(dst[...,None]==ranks).any(2)  # [source,token,executing lane]
         n=contributes.sum(2); before=n.cumsum(1)-n
         positions=before[...,None]+contributes.cumsum(2)-contributes
-        for src in range(64):
+        for src in source_rows:
             gateway=host*16+src%16
             for lane in range(16):
                 rows=positions[src,contributes[src,:,lane],lane]
                 counts[ranks[lane],gateway]+=int(bool(len(rows)))+np.count_nonzero(np.diff(rows)!=1)
     return counts
+
+
+def early_tail_loads(ids):
+    """Only FC2 wave 0 (source ranks 0..31) has completed at the early posting point."""
+    tail=ids[:,(ids.shape[1]+1)//2:]
+    links,_=traffic_counts(tail)
+    puts=direct_return_counts(tail,range(32))
+    return {(r,16*(r//16)+lane):(int(links[lane:32:16,r].sum())*4160,int(puts[r,16*(r//16)+lane]))
+            for r in range(64) for lane in range(16) if lane!=r%16}
 
 
 def segment_return_loads(ids):
@@ -170,9 +179,9 @@ def early_dispatch_lead(rank, events, by_stage):
     return lead
 
 
-def rank_trace(rank,events,bs,links,hosts,direct=None,inputs=None,schedule=0,segments=None):
+def rank_trace(rank,events,bs,links,hosts,direct=None,inputs=None,schedule=0,segments=None,early_tail=None):
     groups=defaultdict(list); by_stage={}
-    cube=[]; net=[]; peer_wait=[]; barrier=[]; cube_tail=[]; early_net=[]; first_combine=[]; tail_combine=[]
+    cube=[]; net=[]; peer_wait=[]; barrier=[]; cube_tail=[]; early_net=[]; early_tail_net=[]; first_combine=[]; tail_combine=[]
     for e in events:
         a=e["args"]; stage=a["stage"]; engine=a["engine"]
         interval=(e["ts"],e["ts"]+e["dur"])
@@ -180,6 +189,7 @@ def rank_trace(rank,events,bs,links,hosts,direct=None,inputs=None,schedule=0,seg
         if stage in ("RoutedFC1","FC2","FC2Tail") and engine=="AIC":cube.append(interval)
         if stage=="FC2Tail" and engine=="AIC":cube_tail.append(interval)
         if stage=="ReturnUDMAFirst" and e["cat"]=="UDMA":early_net.append(interval)
+        if stage=="ReturnUDMATailFirst" and e["cat"]=="UDMA":early_tail_net.append(interval)
         if stage=="CombineQuant":first_combine.append(interval)
         if stage=="CombineTail":tail_combine.append(interval)
         if e["cat"] in ("UDMA","RoCE"):net.append(interval)
@@ -201,9 +211,12 @@ def rank_trace(rank,events,bs,links,hosts,direct=None,inputs=None,schedule=0,seg
         if (stage not in GATEWAYS and stage not in INPUT_NET) or rank==peer:continue
         a=e["args"]; size=a["data_bytes"]; dur=e["dur"]
         early=by_stage.get(("ReturnUDMAFirst",peer)) if stage=="ReturnUDMA" else None
+        tail_first=by_stage.get(("ReturnUDMATailFirst",peer)) if stage=="ReturnUDMA" else None
         early_bytes=early["args"]["data_bytes"] if early else 0
         early_us=early["dur"] if early else 0
         size+=early_bytes;dur+=early_us
+        if tail_first:
+            size+=tail_first["args"]["data_bytes"];dur+=tail_first["dur"]
         get_stage={"DispatchUDMA":"LocalHeadGet","InputTailUDMA":"LocalTailGet"}.get(stage)
         pre=by_stage.get((get_stage,peer))
         if schedule&1 and get_stage and pre is None:raise ValueError(f"Missing {get_stage} for {rank}->{peer}")
@@ -224,7 +237,7 @@ def rank_trace(rank,events,bs,links,hosts,direct=None,inputs=None,schedule=0,seg
             live=slots=predicted=requests=0
             for i,event in enumerate((head,e)):
                 n,b,p=segments[stage,rank,peer,i]
-                extra=early if i==0 else None
+                extra=early if i==0 else tail_first
                 issued=event["args"]
                 split[f"段{i}设备B"]=issued["data_bytes"]+(extra["args"]["data_bytes"] if extra else 0)
                 split[f"段{i}设备PUT"]=issued["data_puts"]+(extra["args"]["data_puts"] if extra else 0)
@@ -264,6 +277,15 @@ def rank_trace(rank,events,bs,links,hosts,direct=None,inputs=None,schedule=0,seg
             for i in range(2):
                 for col in ("设备B","设备PUT","推导B","推导PUT","投递结束us"):
                     key=f"段{i}{col}";transfers[-1][key]=split.get(key)
+        if early_tail is not None:
+            measured_b=measured_puts=expected_b=expected_puts=post_us=None
+            if stage=="ReturnUDMA":
+                if tail_first is None:raise ValueError(f"Missing early tail PUT on rank {rank}, peer {peer}")
+                expected_b,expected_puts=early_tail[rank,peer]
+                measured_b=tail_first["args"]["data_bytes"];measured_puts=tail_first["args"]["data_puts"]
+                post_us=tail_first["ts"]+tail_first["dur"]
+            transfers[-1].update({"提前尾段设备B":measured_b,"提前尾段推导B":expected_b,
+                "提前尾段设备PUT":measured_puts,"提前尾段推导PUT":expected_puts,"提前尾段投递结束us":post_us})
     # These intervals share this rank's time axis. Do not sum parallel core times.
     c,n=length(cube),length(net)
     overlap=max(0.,min(c,n,c+n-length(cube+net)))
@@ -312,7 +334,9 @@ def rank_trace(rank,events,bs,links,hosts,direct=None,inputs=None,schedule=0,seg
         "首个已就绪FC1块开始us":first_issue,
         "已就绪首块与通信交集us":overlap_us([(e["ts"],e["ts"]+e["dur"]) for e in first_tiles],net),
         "后半FC2与前半Combine交集us":overlap_us(cube_tail,first_combine),
-        "前半UDMA与后半Combine交集us":overlap_us(early_net,tail_combine),"打点首入us":first,"打点末出us":last,"打点跨度us":last-first,
+        "前半UDMA与后半Combine交集us":overlap_us(early_net,tail_combine),
+        "提前尾段UDMA投递与后半Combine交集us":overlap_us(early_tail_net,tail_combine) if early_tail is not None else None,
+        "打点首入us":first,"打点末出us":last,"打点跨度us":last-first,
         "AIC投影区间us":c,"通信区间us":n,"投影通信重叠us":overlap,"未被投影覆盖通信us":n-overlap,
         "等对端并集us":length(peer_wait),"混合核屏障并集us":length(barrier)}
 
@@ -327,6 +351,7 @@ def write_case(folder,result):
     schedule=result.get('schedule',0)
     inputs=input_counts(ids,mode,schedule) if mode else None
     segments=segment_return_loads(ids) if schedule&64 else None
+    early_tail=early_tail_loads(ids) if schedule&128 else None
     direct=direct_return_counts(ids) if result.get("direct_return") and segments is None else None
     doc=json.loads((folder/"pipeline.json").read_text())
     meta=doc["otherData"]; grouped=defaultdict(list)
@@ -346,7 +371,7 @@ def write_case(folder,result):
     slotloads=[np.bincount(x.ravel(),minlength=64*P).reshape(64,P) for x in halves]
     ranks=[]; stages=[]; transfers=[]
     for rank,p in enumerate(details):
-        st,tr,t=rank_trace(rank,grouped[rank],bs,links,hosts,direct,inputs,schedule,segments)
+        st,tr,t=rank_trace(rank,grouped[rank],bs,links,hosts,direct,inputs,schedule,segments,early_tail)
         expected=36+18*(int(mode>0)+int(mode>=3))
         if len(tr)!=expected:raise ValueError(f"EP64 rank {rank}: expected {expected} non-self gateway phases, got {len(tr)}")
         stages.extend(st); transfers.extend(tr)
@@ -372,6 +397,10 @@ def write_case(folder,result):
             for x in transfers if x["阶段"] in ("ReturnUDMA","ReturnRoCE") for i in range(2) for col in ("B","PUT"))
         result["return_segment_observations_match"]=segment_observations_match(ids,grouped)
         byte_ok=byte_ok and result["return_segment_puts_match"]
+    if early_tail is not None:
+        result["early_tail_puts_match"]=all(x[f"提前尾段设备{col}"]==x[f"提前尾段推导{col}"]
+            for x in transfers if x["阶段"]=="ReturnUDMA" for col in ("B","PUT"))
+        byte_ok=byte_ok and result["early_tail_puts_match"]
     tail=max(ranks,key=lambda r:r["保留三次均值us"])
     hotspot=max((s for s in stages if s["rank"]==tail["rank"] and not s["阶段ID"].startswith("Wait")),
                 key=lambda s:s["区间并集us"])

@@ -11,7 +11,8 @@ GATEWAYS = {"DispatchRoCE": ("Dispatch", False), "DispatchUDMA": ("Dispatch", Tr
 INPUT_NET={"InputMetaRoCE":("输入元数据",False),"InputMetaUDMA":("输入元数据",True),
            "InputTailRoCE":("后段输入",False),"InputTailUDMA":("后段输入",True)}
 RETURN_HEAD={"ReturnUDMAHead":("首段回传",True),"ReturnRoCEHead":("首段回传",False)}
-SEGMENT_TRANSFERS={"ReturnUDMAFirst","ReturnUDMAHead","ReturnUDMA","ReturnRoCEHead","ReturnRoCE"}
+WAVE_PUTS={"ReturnUDMAFirst":("首波源卡回传",True),"ReturnUDMATailFirst":("首波源卡尾段预投",True)}
+SEGMENT_TRANSFERS={*WAVE_PUTS,"ReturnUDMAHead","ReturnUDMA","ReturnRoCEHead","ReturnRoCE"}
 WAVE_STAGES={"ReturnUDMAFirst","FC2Tail","WaitFC2Tail","CombineTail"}
 FLOW_SAMPLES={"ActHeadBlock","ActTailBlock","DownHeadBlock","DownTailBlock"}
 LABELS = {"SendFoldPlan":"发送后建立本核 Fold 目录读取集合","PackAfterCredit":"投递信用后的本卡激活打包","ProjectionJoin":"本核组权重环交接","ActHeadBlock":"已就绪的 SwiGLU 分片（首例）",
@@ -30,7 +31,7 @@ COLORS = {"计算":"#126c87", "路由与搬运":"#778596", "RoCE":"#db7720", "UD
 def describe(stage, rank, lane, selective=False, schedule=0):
     group, sub = divmod(lane, 3)
     gate = stage.removeprefix("Wait")
-    portals={**GATEWAYS,**INPUT_NET,**RETURN_HEAD,"ReturnUDMAFirst":("Combine 前半",True)}
+    portals={**GATEWAYS,**INPUT_NET,**RETURN_HEAD,**WAVE_PUTS}
     if gate in portals:
         phase,local=portals[gate]
         v = group*2+sub-1
@@ -49,9 +50,10 @@ def describe(stage, rank, lane, selective=False, schedule=0):
         if issued_only and peer!=rank:op="投递 payload/commit"
         if schedule&1 and stage in ("DispatchRoCE","InputTailRoCE","ReturnUDMAFirst") and peer!=rank:
             op="提交（完成确认延后）"
+        if stage=="ReturnUDMATailFirst" and peer!=rank:op="仅投递数据"
         args = {"peer_rank":peer,"transport":transport}
         if schedule&64 and stage in SEGMENT_TRANSFERS:
-            args["segment"]=int(stage in ("ReturnUDMA","ReturnRoCE"))
+            args["segment"]=int(stage in ("ReturnUDMA","ReturnRoCE","ReturnUDMATailFirst"))
         if peer!=rank:args["qp"]=0 if local else 1
         return f"{phase} · {transport} · {op}", "等待对端" if stage!=gate else transport, args
     if stage in ("LocalHeadGet","LocalTailGet"):
@@ -115,6 +117,26 @@ def write_trace(folder, names, stamps, clocks, *, bs, load, cycles_per_us, refer
     direct="DirectDirectory" in names and valid[:,:,names.index("DirectDirectory")].any()
     skip=(set() if wave else WAVE_STAGES) | ({"PackReturn","ReturnDirectory"} if direct else {"DirectDirectory"})
     def present(s):return s in names and valid[:,:,names.index(s)].any()
+    tail_prepost="ReturnUDMATailFirst"
+    if schedule&128:
+        lanes=[3*(v//2)+1+v%2 for v in range(16)]
+        if not (schedule&64 and present("FC2Tail") and present("ReturnUDMAFirst") and tail_prepost in names):
+            raise ValueError("Early tail PUT requires a traced FC2 wave and two return segments")
+        coverage=valid[:,:,names.index(tail_prepost)]
+        if not coverage[:,lanes].all() or int(coverage.sum())!=n*16:
+            raise ValueError("Early tail PUT has incorrect QP0 owner coverage")
+        for stage in ("ReturnUDMAFirst","ReturnUDMAHead"):
+            if stage not in names or not valid[:,lanes,names.index(stage)].all():
+                raise ValueError(f"Missing adjacent QP0 stage: {stage}")
+        scan=stamps[:,lanes,names.index(tail_prepost)]
+        if (scan[:,:,0]<stamps[:,lanes,names.index("ReturnUDMAFirst"),1]).any() or (
+            scan[:,:,1]>stamps[:,lanes,names.index("ReturnUDMAHead"),0]).any():
+            raise ValueError("Early tail PUT is outside its issuing lane's first-wave interval")
+        for rank in range(n):
+            if scan[rank,rank%16,2]!=0:raise ValueError("Self gateway issued an early tail transfer")
+    else:
+        if present(tail_prepost):raise ValueError("Unexpected early tail PUT on the control schedule")
+        skip.add(tail_prepost)
     selective=present("InputMetaRoCE")
     if not selective:skip.update(("InputMetaRoCE","WaitInputMetaRoCE","InputMetaUDMA","WaitInputMetaUDMA","InputGrant","InputPlan"))
     if not present("InputTailRoCE"):skip.update(("InputTailRoCE","WaitInputTailRoCE","InputTailUDMA","WaitInputTailUDMA","InputTailGrant"))
@@ -174,7 +196,7 @@ def write_trace(folder, names, stamps, clocks, *, bs, load, cycles_per_us, refer
                 if schedule&64 and stage in SEGMENT_TRANSFERS:
                     extra["data_puts"]=data_bytes>>32
                     data_bytes&=0xffffffff
-                if stage in GATEWAYS or stage in INPUT_NET or stage in RETURN_HEAD or stage in ("ReturnUDMAFirst","LocalHeadGet","LocalTailGet"):
+                if stage in GATEWAYS or stage in INPUT_NET or stage in RETURN_HEAD or stage in WAVE_PUTS or stage in ("LocalHeadGet","LocalTailGet"):
                     if data_bytes<0 or (not (direct or selective) and data_bytes==0):raise ValueError(f"Missing gateway byte count: rank {rank}, lane {lane}, {stage}")
                     extra["data_bytes"]=data_bytes  # sum of actual transfer descriptors; excludes commit
                 if stage=="FoldBF16" and schedule&8:extra["tokens_done"]=data_bytes>>16

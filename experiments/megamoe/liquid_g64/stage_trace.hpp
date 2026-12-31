@@ -39,7 +39,8 @@ namespace G64 {
     X(ProjectionJoin) X(ActHeadBlock) X(ActTailBlock) X(DownHeadBlock) X(DownTailBlock) \
     X(FoldHost0) X(FoldHost1) X(FoldHost2) X(FoldHost3) X(FoldSplit) X(FoldFirstWrite) X(FoldLastWrite) X(FoldDrain) \
     X(ReturnUDMAHead) X(ReturnRoCEHead) X(GatewayHeadReady) X(GatewayTailReady) \
-    X(FoldHeadHost0) X(FoldHeadHost1) X(FoldHeadHost2) X(FoldHeadHost3) X(FoldHeadWrites) X(FoldTailWrites)
+    X(FoldHeadHost0) X(FoldHeadHost1) X(FoldHeadHost2) X(FoldHeadHost3) X(FoldHeadWrites) X(FoldTailWrites) \
+    X(ReturnUDMATailFirst)
 #define G64_STAGE_ENUM(s) s,
 enum class Stage : unsigned { G64_STAGE_LIST(G64_STAGE_ENUM) Count };
 #undef G64_STAGE_ENUM

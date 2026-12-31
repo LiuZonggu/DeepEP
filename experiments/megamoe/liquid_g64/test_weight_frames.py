@@ -15,6 +15,12 @@ class WeightFrame(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"Two return segments"):
                 check_return_schedule(sched,world,bs,direct,4)
 
+    def test_early_tail_requires_two_segments_and_compiled_wave(self):
+        for bs in (448,512):check_return_schedule(249,64,bs,True,4,wave=True)
+        for sched,bs,wave in ((249,448,False),(249,60,False),(185,448,True)):
+            with self.assertRaisesRegex(ValueError,"two-wave"):
+                check_return_schedule(sched,64,bs,True,4,wave=wave)
+
     def test_records_and_fallback(self):
         gen=torch.Generator().manual_seed(628)
         w=torch.randint(256,(2,3,4,256,32),dtype=torch.uint8,generator=gen)

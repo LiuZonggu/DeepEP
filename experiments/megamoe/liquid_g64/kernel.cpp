@@ -585,8 +585,8 @@ __aicore__ inline void fc2Return(GM_ADDR peersAddr,GM_ADDR tmp,GM_ADDR w2,GM_ADD
     }
 #ifdef __DAV_C310_VEC__
     if constexpr(Wave){
-        // Each peer's QP stays on its original AIV. First two host segments cannot
-        // overlap the last two; the single commit is sent only after both waves.
+        // Source ranks 0..31 have completed Combine. Payloads already issued
+        // on this QP are skipped after CombineTail; only that later path commits.
         if(Network && v<16)gw.earlyReturn(trace,map);
         else{
             trace.begin(Stage::CombineTail);
@@ -832,14 +832,24 @@ template<bool Network,bool Trace,unsigned Chunks,bool Wave=false>
 static void g64_launch_chunks(void* stream,uint8_t** p,G64::Shape c,uint8_t* stamps){
     G64::mega_moe_g64<Chunks,Network,Trace,Wave><<<c.cores,nullptr,stream>>>(G64_ARGS,stamps);
 }
+// The Python harness uses the loaded binary's dispatch predicate before capture.
+extern "C" unsigned g64_return_wave(G64::Shape c){
+#ifdef G64_RETURN_OVERLAP
+    return c.bs>=448 && (c.world*c.bs)%32==0 && (c.chunks==0 || c.chunks==32);
+#else
+    return 0;
+#endif
+}
 template<bool Network,bool Trace>
 static void g64_launch(void* stream,uint8_t** p,G64::Shape c,uint8_t* stamps){
     constexpr unsigned required=G64::FlowNet|G64::DeferredPut|G64::EarlyFold;
     if(!Network || c.bs<60 || !c.directReturn || c.inputMode!=4 || (c.schedule&required)!=required)
         c.schedule&=~G64::SegmentedReturn;
+    const bool wave=g64_return_wave(c);
+    if(!(c.schedule&G64::SegmentedReturn) || !wave)c.schedule&=~G64::EarlyTailPut;
     unsigned chunks=c.chunks?c.chunks:(c.bs<=10?8U:32U);
 #ifdef G64_RETURN_OVERLAP
-    if(c.bs>=448 && (c.world*c.bs)%32==0 && chunks==32){
+    if(wave){
         g64_launch_chunks<Network,Trace,32,true>(stream,p,c,stamps);return;
     }
 #endif

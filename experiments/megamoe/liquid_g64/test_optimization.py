@@ -80,6 +80,29 @@ class Optimization(unittest.TestCase):
         self.assertEqual((row["段1设备B"],row["段1推导B"],row["数据请求B(设备)"],row["提交标志B(协议)"]),(8320,8320,24960,64))
         self.assertIsNone(row["等对端提交us"])
 
+    def test_early_tail_only_charges_ready_sources_and_keeps_commits(self):
+        from optimization import early_tail_loads,segment_return_loads,rank_trace
+        ids=np.full((64,5,8),-1,np.int32)
+        ids[0,3,:2]=[12,13];ids[0,4,0]=14    # both tokens in a contiguous run, duplicated rank in token 3
+        ids[16,4,0]=12;ids[32,3,0]=12        # source 32 must wait for CombineTail
+        ids[48,2,0]=12                       # odd BS: token 2 belongs to the head
+        loads=segment_return_loads(ids);early=early_tail_loads(ids)
+        self.assertEqual(early[1,0],(3*4160,2))
+        self.assertEqual(early[2,0],(0,0))
+        self.assertEqual(loads["ReturnUDMA",1,0,1],(4,4*4160,3))
+        links,hosts=traffic_counts(ids);trace=[]
+        def emit(stage,ts,rows,puts):
+            trace.append(dict(name=stage,cat="UDMA",ts=ts,dur=1,args=dict(stage=stage,rank=1,
+                group=0,engine="AIV0",transport="UDMA",peer_rank=0,qp=0,data_puts=puts,data_bytes=rows*4160)))
+        emit("ReturnUDMAFirst",1,0,0);emit("ReturnUDMATailFirst",2,3,2)
+        emit("ReturnUDMAHead",4,1,1);emit("ReturnUDMA",5,1,1)
+        row=rank_trace(1,trace,5,links,hosts,schedule=64|128,segments=loads,early_tail=early)[1][0]
+        self.assertEqual((row["提前尾段设备PUT"],row["提前尾段推导PUT"],row["段1设备PUT"],row["段1推导PUT"]),(2,2,3,3))
+        self.assertEqual((row["数据请求B(设备)"],row["数据请求B(推导)"],row["提交标志B(协议)"]),(5*4160,5*4160,64))
+        del trace[1]
+        with self.assertRaisesRegex(ValueError,"Missing early tail"):
+            rank_trace(1,trace,5,links,hosts,schedule=64|128,segments=loads,early_tail=early)
+
     def test_early_dispatch_requires_complete_posts_to_all_three_peers(self):
         from optimization import early_dispatch_lead
         rank = 17

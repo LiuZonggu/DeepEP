@@ -35,8 +35,23 @@ static void testReturnSegments(){
         }
     }
 }
+static void testFirstWaveOwnership(){
+    constexpr unsigned two=FlowNet|DeferredPut|EarlyFold|SegmentedReturn;
+    for(unsigned wave:{0U,2U})for(unsigned flags:{two,two|EarlyTailPut}){
+        for(bool head:{true,false}){
+            const unsigned pre=GatewayLayout::prepostedHosts(wave,head,flags);
+            // Each segment is visited once per source host. A row can be
+            // preposted only when its whole source rank has finished Combine.
+            for(unsigned src=0;src<64;++src){
+                bool beforeJoin=src<32 && wave==2 && (head || (flags&EarlyTailPut));
+                assert((unsigned(beforeJoin)+unsigned(src/16>=pre))==1);
+            }
+        }
+    }
+}
 int main(){
     testReturnSegments();
+    testFirstWaveOwnership();
     for(unsigned src=0;src<64;++src)for(int id=0;id<int(64*E);++id){
         int dst=physicalId(id,src,64);
         unsigned rank=dst/P,slot=dst%P;

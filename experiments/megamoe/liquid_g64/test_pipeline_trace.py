@@ -44,6 +44,35 @@ class PipelineTrace(unittest.TestCase):
             stamps[0,1,names.index("FoldHeadWrites"),2]=0
             with self.assertRaisesRegex(ValueError,"coverage"):write_trace(folder,names,stamps,clocks,**args)
 
+    def test_early_tail_prepost_checks_lane_coverage_and_order_in_both_arms(self):
+        names=["FC2","RoutedFC1","FC2Tail","ReturnUDMAFirst","ReturnUDMATailFirst","ReturnUDMAHead",
+               "ReturnUDMA","GatewayHeadReady","GatewayTailReady","ReturnRoCEHead","ReturnRoCE",
+               "FoldBF16","FoldHeadWrites","FoldTailWrites","DirectDirectory"]
+        stamps=np.zeros((1,84,len(names),3),np.int64)
+        def mark(lanes,stage,value=0):
+            i=names.index(stage);stamps[0,lanes,i]=(110+2*i,111+2*i,value)
+        mark(slice(None),"FC2");mark(slice(None),"RoutedFC1");mark(0,"FC2Tail")
+        qp0=[3*(v//2)+1+v%2 for v in range(16)]
+        folds=[3*(v//2)+1+v%2 for v in range(56)]
+        for stage in ("FoldHeadWrites","FoldTailWrites"):mark(folds,stage,4)
+        mark(folds,"FoldBF16",8<<16)
+        for stage in ("ReturnUDMAFirst","ReturnUDMATailFirst","ReturnUDMAHead","ReturnUDMA"):
+            mark(qp0,stage,(1<<32)+4160)
+        stamps[0,qp0[0],names.index("ReturnUDMATailFirst"),2]=0
+        for stage in ("GatewayHeadReady","GatewayTailReady","ReturnRoCEHead","ReturnRoCE"):
+            mark(qp0[:4],stage,(1<<32)+4160 if stage.startswith("Return") else 5)
+        mark(1,"DirectDirectory")
+        with tempfile.TemporaryDirectory() as folder:
+            args=dict(bs=448,load="balanced",cycles_per_us=1,reference=100,release_skew=0)
+            clocks=np.array([[0,0,90,105,1]])
+            write_trace(folder,names,stamps,clocks,schedule=249,**args)
+            with self.assertRaisesRegex(ValueError,"control schedule"):write_trace(folder,names,stamps,clocks,schedule=121,**args)
+            i=names.index("ReturnUDMATailFirst")
+            stamps[0,qp0[1],i,1]+=10
+            with self.assertRaisesRegex(ValueError,"interval"):write_trace(folder,names,stamps,clocks,schedule=249,**args)
+            stamps[0,qp0[1],i]=0
+            with self.assertRaisesRegex(ValueError,"coverage"):write_trace(folder,names,stamps,clocks,schedule=249,**args)
+
     def test_shared_clock_and_actual_lanes(self):
         # Synthetic device counters only for testing the exporter. Rank 1 starts
         # two us late; normalizing each rank to its own first event would erase it.
