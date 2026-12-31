@@ -10,6 +10,8 @@ GATEWAYS = {"DispatchRoCE": ("Dispatch", False), "DispatchUDMA": ("Dispatch", Tr
             "ReturnUDMA": ("Combine", True), "ReturnRoCE": ("Combine", False)}
 INPUT_NET={"InputMetaRoCE":("输入元数据",False),"InputMetaUDMA":("输入元数据",True),
            "InputTailRoCE":("后段输入",False),"InputTailUDMA":("后段输入",True)}
+RETURN_HEAD={"ReturnUDMAHead":("首段回传",True),"ReturnRoCEHead":("首段回传",False)}
+SEGMENT_TRANSFERS={"ReturnUDMAFirst","ReturnUDMAHead","ReturnUDMA","ReturnRoCEHead","ReturnRoCE"}
 WAVE_STAGES={"ReturnUDMAFirst","FC2Tail","WaitFC2Tail","CombineTail"}
 FLOW_SAMPLES={"ActHeadBlock","ActTailBlock","DownHeadBlock","DownTailBlock"}
 LABELS = {"SendFoldPlan":"发送后建立本核 Fold 目录读取集合","PackAfterCredit":"投递信用后的本卡激活打包","ProjectionJoin":"本核组权重环交接","ActHeadBlock":"已就绪的 SwiGLU 分片（首例）",
@@ -28,7 +30,7 @@ COLORS = {"计算":"#126c87", "路由与搬运":"#778596", "RoCE":"#db7720", "UD
 def describe(stage, rank, lane, selective=False, schedule=0):
     group, sub = divmod(lane, 3)
     gate = stage.removeprefix("Wait")
-    portals={**GATEWAYS,**INPUT_NET,"ReturnUDMAFirst":("Combine 前半",True)}
+    portals={**GATEWAYS,**INPUT_NET,**RETURN_HEAD,"ReturnUDMAFirst":("Combine 前半",True)}
     if gate in portals:
         phase,local=portals[gate]
         v = group*2+sub-1
@@ -42,12 +44,14 @@ def describe(stage, rank, lane, selective=False, schedule=0):
             op="复用本地缓冲"
         if selective and stage in ("DispatchUDMA","InputTailUDMA") and peer!=rank:op="按需 GET 及本地完成"
         issued_only=bool(schedule&8 and stage==gate and
-            (stage in ("DispatchRoCE","ReturnUDMA","ReturnUDMAFirst","ReturnRoCE","InputTailRoCE","InputMetaRoCE","InputMetaUDMA") or
+            (stage in SEGMENT_TRANSFERS or stage in ("DispatchRoCE","InputTailRoCE","InputMetaRoCE","InputMetaUDMA") or
              (stage=="DispatchUDMA" and not selective)))
         if issued_only and peer!=rank:op="投递 payload/commit"
         if schedule&1 and stage in ("DispatchRoCE","InputTailRoCE","ReturnUDMAFirst") and peer!=rank:
             op="提交（完成确认延后）"
         args = {"peer_rank":peer,"transport":transport}
+        if schedule&64 and stage in SEGMENT_TRANSFERS:
+            args["segment"]=int(stage in ("ReturnUDMA","ReturnRoCE"))
         if peer!=rank:args["qp"]=0 if local else 1
         return f"{phase} · {transport} · {op}", "等待对端" if stage!=gate else transport, args
     if stage in ("LocalHeadGet","LocalTailGet"):
@@ -70,10 +74,17 @@ def describe(stage, rank, lane, selective=False, schedule=0):
         if sub==0 or not 0<=v<4:raise ValueError("Invalid credit lane")
         return ("等待对端允许复用输入缓冲" if stage=="InputCredit" else "等待对端允许复用输出缓冲"),"等待对端",{
             "peer_rank":v*16+rank%16,"transport":"RoCE","qp":1}
-    if stage.startswith("FoldHost"):
+    if stage in ("GatewayHeadReady","GatewayTailReady"):
+        v=group*2+sub-1
+        if not sub or not 0<=v<4:raise ValueError("Invalid outgoing return gateway owner")
+        return "网关等本段全部机内贡献","等待对端",{"source_rank":16*v+rank%16,"segment":int(stage=="GatewayTailReady")}
+    if stage in ("FoldHeadWrites","FoldTailWrites"):
+        return "本段首个至末个 BF16 写回","计算",{"segment":int(stage=="FoldTailWrites")}
+    if stage.startswith(("FoldHost","FoldHeadHost")):
         h=int(stage[-1]);peer=16*h+rank%16
         return (f"Fold 等 host {h} 返回提交","等待对端",{
-            "peer_host":h,"peer_rank":peer,"transport":"本卡复制" if peer==rank else "RoCE","qp":0 if peer==rank else 1})
+            "peer_host":h,"peer_rank":peer,"transport":"本卡复制" if peer==rank else "RoCE","qp":0 if peer==rank else 1,
+            "segment":int(bool(schedule&64) and stage.startswith("FoldHost"))})
     if stage in ("FoldSplit","FoldFirstWrite","FoldLastWrite","FoldDrain"):
         label={"FoldSplit":"Fold 已齐/挂起分片","FoldFirstWrite":"Fold 首个就绪 token 写回",
                "FoldLastWrite":"Fold 最后 token 写回","FoldDrain":"Fold 后最终 drain/quiet"}[stage]
@@ -115,6 +126,21 @@ def write_trace(folder, names, stamps, clocks, *, bs, load, cycles_per_us, refer
     else:skip.update(("PutDrainUDMA","PutDrainRoCE","PackAfterCredit","InputCreditPost"))
     if not schedule&8:skip.add("SendFoldPlan")
     skip.update(("FoldHost0","FoldHost1","FoldHost2","FoldHost3","FoldSplit","FoldFirstWrite","FoldLastWrite","FoldDrain"))
+    skip.update(f"FoldHeadHost{h}" for h in range(4))
+    if schedule&64:
+        skip.add("WaitReturnUDMA")  # The four RoCE owners each acquire all incoming QP0 commits.
+        for stage,owners in (("ReturnUDMAHead",16),("ReturnUDMA",16),("GatewayHeadReady",4),
+                             ("GatewayTailReady",4),("ReturnRoCEHead",4),("ReturnRoCE",4)):
+            lanes=[3*(v//2)+1+v%2 for v in range(owners)]
+            if stage not in names or not valid[:,lanes,names.index(stage)].all():
+                raise ValueError(f"Missing segment owner: {stage}")
+        for segment,stage in enumerate(("FoldHeadWrites","FoldTailWrites")):
+            cut=(bs+1)//2
+            counts=np.bincount(np.arange(0,cut) % 56 if segment==0 else np.arange(cut,bs) % 56,minlength=56)
+            lanes=[3*(v//2)+1+v%2 for v in range(56)]
+            if np.any(stamps[:,lanes,names.index(stage),2]!=counts):
+                raise ValueError(f"Fold segment coverage disagrees with BS: {stage}")
+    else:skip.update((*RETURN_HEAD,"GatewayHeadReady","GatewayTailReady","FoldHeadWrites","FoldTailWrites"))
     skip.update(FLOW_SAMPLES) # optional samples on the first nonempty shard per lane/pass
     if schedule&2:skip.update(("WaitFC1","WaitActivation","SwiGLUQuant"))
     else:skip.add("ProjectionJoin")
@@ -145,11 +171,16 @@ def write_trace(folder, names, stamps, clocks, *, bs, load, cycles_per_us, refer
             for i in np.flatnonzero(valid[rank,lane]):
                 start,end,data_bytes=map(int,stamps[rank,lane,i]); stage=names[i]
                 label,category,extra=describe(stage,rank,lane,selective,schedule)
-                if stage in GATEWAYS or stage in INPUT_NET or stage in ("ReturnUDMAFirst","LocalHeadGet","LocalTailGet"):
+                if schedule&64 and stage in SEGMENT_TRANSFERS:
+                    extra["data_puts"]=data_bytes>>32
+                    data_bytes&=0xffffffff
+                if stage in GATEWAYS or stage in INPUT_NET or stage in RETURN_HEAD or stage in ("ReturnUDMAFirst","LocalHeadGet","LocalTailGet"):
                     if data_bytes<0 or (not (direct or selective) and data_bytes==0):raise ValueError(f"Missing gateway byte count: rank {rank}, lane {lane}, {stage}")
                     extra["data_bytes"]=data_bytes  # sum of actual transfer descriptors; excludes commit
                 if stage=="FoldBF16" and schedule&8:extra["tokens_done"]=data_bytes>>16
-                if stage.startswith("FoldHost"):extra["epoch"]=int(data_bytes)
+                if stage.startswith(("FoldHost","FoldHeadHost")) or stage in ("GatewayHeadReady","GatewayTailReady"):
+                    extra["epoch"]=int(data_bytes)
+                if stage in ("FoldHeadWrites","FoldTailWrites"):extra["tokens_done"]=data_bytes
                 if stage=="FoldSplit":
                     extra["early_tokens"]=int(data_bytes)>>16
                     extra["total_tokens"]=int(data_bytes)&65535
@@ -174,13 +205,14 @@ def write_trace(folder, names, stamps, clocks, *, bs, load, cycles_per_us, refer
         for lane in range(84):
             group,sub=divmod(lane,3);v=2*group+sub-1
             if sub==0:continue
-            for h in range(4):
-                stage=f"FoldHost{h}"
+            for port in range(8 if schedule&64 else 4):
+                h=port%4
+                stage=f"FoldHeadHost{h}" if schedule&64 and port<4 else f"FoldHost{h}"
                 if stage not in names:continue
                 i=names.index(stage)
                 if not valid[rank,lane,i]:continue
                 start,end,data=map(int,stamps[rank,lane,i])
-                fold_rows.append(dict(rank=rank,aiv=v,peer_host=h,peer_rank=16*h+rank%16,
+                fold_rows.append(dict(rank=rank,aiv=v,peer_host=h,peer_rank=16*h+rank%16,segment=port//4,
                     epoch=data,poll_start_us=round((start+offset-reference)/cycles_per_us,3),
                     observed_us=round((end+offset-reference)/cycles_per_us,3),
                     wait_us=round((end-start)/cycles_per_us,3)))

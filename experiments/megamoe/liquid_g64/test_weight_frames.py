@@ -2,10 +2,19 @@
 import unittest
 import numpy as np
 import torch
-from runtime import projection_weights
+from runtime import projection_weights,check_return_schedule
 
 
 class WeightFrame(unittest.TestCase):
+    def test_segment_schedule_requires_direct_scoped_epochs(self):
+        for bs in (60,448,512):check_return_schedule(121,64,bs,True,4)
+        with self.assertRaisesRegex(ValueError,"overlap"):
+            check_return_schedule(121,64,448,True,2)
+        for sched,world,bs,direct in ((120,64,448,True),(113,64,448,True),(89,64,448,True),
+                                      (121,16,448,True),(121,64,10,True),(121,64,448,False)):
+            with self.assertRaisesRegex(ValueError,"Two return segments"):
+                check_return_schedule(sched,world,bs,direct,4)
+
     def test_records_and_fallback(self):
         gen=torch.Generator().manual_seed(628)
         w=torch.randint(256,(2,3,4,256,32),dtype=torch.uint8,generator=gen)

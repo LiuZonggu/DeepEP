@@ -8,6 +8,7 @@ import torch.distributed as dist
 from routes import E
 
 H, I, K = 4096, 1536, 8
+EARLY_FOLD, SEGMENTED_RETURN = 32, 64
 
 
 class Shape(C.Structure):
@@ -48,6 +49,19 @@ def projection_weights(w, framed, split):
     return (data,meta,ch),mode
 
 
+def prepare_projections(w1,w2):
+    framed=os.getenv("G64_WEIGHT_FRAME","0")=="1"
+    split=os.getenv("G64_SPLIT_DECODE","0")=="1"
+    return projection_weights(w1,framed,split),projection_weights(w2,framed,split)
+
+
+def check_return_schedule(schedule,world,bs,direct,input_mode):
+    if schedule&SEGMENTED_RETURN:
+        required=1|8|EARLY_FOLD
+        if world!=64 or bs<60 or not direct or input_mode!=4 or schedule&required!=required:
+            raise ValueError("Two return segments require EP64, BS >= 60, direct return, overlap inputs, FlowNet, deferred PUT and EarlyFold")
+
+
 class Plan:
     def __init__(self,library,capacity=512):
         self.group=dist.group.WORLD
@@ -77,7 +91,10 @@ class Plan:
         if self.world==64 and os.getenv("G64_DEFER_SEND","1")=="1":self.schedule|=8
         if self.world==16:self.schedule&=2
         if os.getenv("G64_NO_FLOW_MATH","0")=="1": self.schedule&=~2
-        if os.getenv("G64_EARLY_FOLD","0")=="1": self.schedule|=32
+        if os.getenv("G64_EARLY_FOLD","0")=="1": self.schedule|=EARLY_FOLD
+        segments=os.getenv("G64_RETURN_SEGMENTS","1")
+        if segments not in ("1","2"):raise ValueError("G64_RETURN_SEGMENTS must be 1 or 2")
+        if segments=="2":self.schedule|=SEGMENTED_RETURN
         if self.schedule&1 and self.input_mode!=4:raise ValueError("Network pipelining requires G64_INPUT_MODE=overlap")
         chunk_env=os.getenv("G64_CHUNKS","0").strip()
         self.chunks=int(chunk_env) if chunk_env else 0
@@ -134,7 +151,7 @@ class Plan:
         shape.chunks=getattr(self,"chunks",0)
         return shape
 
-    def prepare(self,x,scale,ids,probs,w1,w2,smooth,y,stamps=None,schedule=None):
+    def prepare(self,x,scale,ids,probs,w1,w2,smooth,y,stamps=None,schedule=None,*,projections=None):
         bs=x.size(0)
         if not 1<=bs<=self.capacity:
             raise ValueError("Invalid batch size")
@@ -148,10 +165,7 @@ class Plan:
         for t,s,d in zip(tensors,shapes,types,strict=True):
             if tuple(t.shape)!=s or t.dtype!=d or t.device!=self.device or not t.is_contiguous():
                 raise ValueError(f"Expected contiguous {d} {s} on {self.device}, got {t.shape}, {t.dtype}, {t.device}")
-        framed=os.getenv("G64_WEIGHT_FRAME","0")=="1"
-        split=os.getenv("G64_SPLIT_DECODE","0")=="1"
-        w1,mode1=projection_weights(w1,framed,split)
-        w2,mode2=projection_weights(w2,framed,split)
+        (w1,mode1),(w2,mode2)=prepare_projections(w1,w2) if projections is None else projections
         buffers=[self.scratch,x,scale,ids,probs,*w1,*w2,smooth,y]
         base=self.gateway or self.peers.data_ptr()
         args=(C.c_void_p*(len(buffers)+1))(base,*(t.data_ptr() for t in buffers))
@@ -160,6 +174,7 @@ class Plan:
         shape.direct_return=self.direct_return
         shape.input_mode=self.input_mode
         shape.schedule=self.schedule if schedule is None else schedule
+        check_return_schedule(shape.schedule,self.world,bs,self.direct_return,self.input_mode)
         if stamps is not None:
             if self.world!=64:raise ValueError("Gateway pipeline tracing requires EP64")
             self.lib.g64_trace_stages.restype=C.c_char_p
@@ -175,4 +190,5 @@ class Plan:
         def forward():
             _=buffers  # Keep all raw pointer owners alive through graph replay.
             self.lib.g64_forward(torch.npu.current_stream().npu_stream,args,shape)
+        forward.buffer_addresses=tuple(args)
         return forward

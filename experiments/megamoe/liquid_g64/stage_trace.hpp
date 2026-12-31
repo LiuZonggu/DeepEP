@@ -37,7 +37,9 @@ namespace G64 {
     X(InputTailRoCE) X(WaitInputTailRoCE) X(InputTailUDMA) X(WaitInputTailUDMA) \
     X(InputStream) X(FirstEarlySeal) X(FirstLateSeal) X(FC1FirstTile) X(InputCredit) X(ReturnCredit) X(InputNetDrain) X(LocalHeadGet) X(LocalTailGet) X(InputCreditPost) X(SendFoldPlan) X(PackAfterCredit) X(PutDrainUDMA) X(PutDrainRoCE) \
     X(ProjectionJoin) X(ActHeadBlock) X(ActTailBlock) X(DownHeadBlock) X(DownTailBlock) \
-    X(FoldHost0) X(FoldHost1) X(FoldHost2) X(FoldHost3) X(FoldSplit) X(FoldFirstWrite) X(FoldLastWrite) X(FoldDrain)
+    X(FoldHost0) X(FoldHost1) X(FoldHost2) X(FoldHost3) X(FoldSplit) X(FoldFirstWrite) X(FoldLastWrite) X(FoldDrain) \
+    X(ReturnUDMAHead) X(ReturnRoCEHead) X(GatewayHeadReady) X(GatewayTailReady) \
+    X(FoldHeadHost0) X(FoldHeadHost1) X(FoldHeadHost2) X(FoldHeadHost3) X(FoldHeadWrites) X(FoldTailWrites)
 #define G64_STAGE_ENUM(s) s,
 enum class Stage : unsigned { G64_STAGE_LIST(G64_STAGE_ENUM) Count };
 #undef G64_STAGE_ENUM
@@ -63,6 +65,9 @@ struct StageTrace {
     }
     __aicore__ inline void bytes(Stage s,unsigned n) const {
         if constexpr(Enabled)AscendC::WriteGmBypassDCache(row+TraceWords*unsigned(s)+2,int64_t(n));
+    }
+    __aicore__ inline void transfer(Stage s,unsigned bytes,unsigned puts) const {
+        if constexpr(Enabled)AscendC::WriteGmBypassDCache(row+TraceWords*unsigned(s)+2,(int64_t(puts)<<32)|bytes);
     }
     __aicore__ inline void end(Stage s) const {
         if constexpr(Enabled){

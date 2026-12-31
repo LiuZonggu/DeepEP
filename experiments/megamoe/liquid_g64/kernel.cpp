@@ -457,6 +457,80 @@ __aicore__ inline void directDirectory(const Gateway& gw,__gm__ int32_t* ids,__g
     }
     trace.end(Stage::DirectDirectory);
 }
+// Each AIV owns tokens v, v+workers, ...; no all-AIV join is needed to read a committed segment.
+template<bool Segmented,bool Traced>
+__aicore__ inline void foldReady(const Gateway& gw,unsigned epoch,__gm__ int32_t* localIds,GM_ADDR y,
+                                 const StageTrace<Traced>& trace){
+    const Shape c=gw.c;const unsigned v=gw.v,workers=2*c.cores,stride=gw.l.packedStride;
+    GM_ADDR returns=gw.base+gw.l.returns;
+    // With two segments, bits 0..3 track head host commits and bits
+    // 4..7 track tail host commits. Never read rows across that fence.
+    const unsigned ports=Segmented?8:4,cut=gw.l.tokenCut(c.bs);
+    constexpr unsigned maxFoldTokens=(512+2*28-1)/(2*28);
+    unsigned need[maxFoldTokens],tokOf[maxFoldTokens],nt=0,unionMask=0;
+    unsigned rowCounts[2]={},written[2]={};
+    trace.begin(Stage::SendFoldPlan);
+    for(unsigned t=v;t<c.bs;t+=workers){
+        unsigned mask=0;
+        for(unsigned k=0;k<K;++k){
+            unsigned id=unsigned(ReadGmBypassDCache(localIds+t*K+k));
+            if(id<c.world*P)mask|=1U<<(id/(16*P));
+        }
+        if(Segmented && t>=cut)mask<<=4;
+        if constexpr(Traced)if(Segmented)++rowCounts[t>=cut];
+        need[nt]=mask;tokOf[nt]=t;nt++;unionMask|=mask;
+    }
+    trace.end(Stage::SendFoldPlan);
+    if(nt){
+        unsigned acquired=0,polled=0,pending=(1U<<nt)-1U,early=0,pollCursor=0;
+        bool firstWrite=true;
+        const auto foldStart=GetSystemCycle();
+        while(pending){
+            if(GetSystemCycle()-foldStart>60000000000ULL)trap();
+            bool newly=false;
+            unsigned port=ports;
+            for(unsigned step=0;step<ports;++step){
+                const unsigned cand=(pollCursor+step)&(ports-1);
+                if((unionMask&(1U<<cand)) && !(acquired&(1U<<cand))){port=cand;break;}
+            }
+            if(port<ports){
+                pollCursor=(port+1U)&(ports-1);
+                const unsigned h=port&3U;
+                const bool head=Segmented && port<4;
+                const Stage hs=static_cast<Stage>(unsigned(head?Stage::FoldHeadHost0:Stage::FoldHost0)+h);
+                if(!(polled&(1U<<port))){polled|=1U<<port;trace.begin(hs);}
+                if(gw.returnCommitObserved(h,epoch,head)){
+                    trace.end(hs);trace.bytes(hs,epoch);
+                    acquired|=1U<<port;newly=true;
+                }
+            }
+            if(newly)DataSyncBarrier<MemDsbT::DDR>();
+            unsigned ready=0;
+            for(unsigned k=0;k<nt;++k)if((pending&(1U<<k)) && !(need[k]&~acquired))ready|=1U<<k;
+            if(!ready)continue;
+            const bool last=(pending&~ready)==0;
+            if(firstWrite)trace.begin(Stage::FoldFirstWrite);
+            if(last)trace.begin(Stage::FoldLastWrite);
+            for(unsigned k=0;k<nt;++k)if(ready&(1U<<k)){
+                const unsigned hosts=(need[k]|(need[k]>>4))&15U;
+                const unsigned part=tokOf[k]>=cut;
+                const Stage writes=part?Stage::FoldTailWrites:Stage::FoldHeadWrites;
+                if constexpr(Traced)if(Segmented && !written[part])trace.begin(writes);
+                Simt::VF_CALL<foldOne<true>>(Simt::Dim3{T},returns,stride,gw.l.header,localIds,(__gm__ bfloat16_t*)y,c,tokOf[k],hosts);
+                if constexpr(Traced)if(Segmented && ++written[part]==rowCounts[part]){
+                    trace.end(writes);trace.bytes(writes,rowCounts[part]);
+                }
+                if(acquired!=unionMask)early++;
+            }
+            if(firstWrite){trace.end(Stage::FoldFirstWrite);firstWrite=false;}
+            if(last)trace.end(Stage::FoldLastWrite);
+            pending&=~ready;
+        }
+        trace.begin(Stage::FoldSplit);
+        trace.bytes(Stage::FoldSplit,(early<<16)|nt);
+        trace.end(Stage::FoldSplit);
+    }
+}
 #endif
 // Source-ordered routing chunks split every expert bucket at the same source-rank boundary.
 // Every contribution of a token is in one wave. No intermediate row or wire buffer is added.
@@ -528,7 +602,10 @@ __aicore__ inline void fc2Return(GM_ADDR peersAddr,GM_ADDR tmp,GM_ADDR w2,GM_ADD
         else Simt::VF_CALL<combine<Network>>(Simt::Dim3{T},peers,ids,weights,inv,dots,scales,channels,ret,gw.l.returnStride,c,v,map);
         trace.end(Stage::CombineQuant);
     }
-    if constexpr(Network)gw.exchange(2,epoch,trace,Wave?2:0,map);
+    if constexpr(Network){
+        if(c.schedule&SegmentedReturn)gw.returnSegments(epoch,trace,map,Wave?2:0);
+        else gw.exchange(2,epoch,trace,Wave?2:0,map);
+    }
 #endif
 #endif
 }
@@ -713,7 +790,7 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
         // InputCredit already established that this same peer retired the previous
         // invocation's Fold. The receive window is reserved through the current Return.
         if((c.directReturn || c.inputMode) && !(c.schedule&(FlowNet|DeferredPut)))input.credit(true,epoch,trace);
-        gw.exchange(3,epoch,trace);
+        if(!(c.schedule&SegmentedReturn))gw.exchange(3,epoch,trace);
     }else rankBarrier(peers,c,v);
     auto* localIds=(__gm__ int32_t*)tmp+c.rank*c.bs*K;
     const bool deferredFold=Network && (c.schedule&DeferredPut);
@@ -725,60 +802,8 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
     const unsigned stride=Network?gw.l.packedStride:c.capacity*(H+64);
     if constexpr(Network){
         if(tokenFold){
-            // Per-token ready Fold: a token may start as soon as every host in its
-            // own 4-bit mask has published this epoch's return commit.
-            constexpr unsigned maxFoldTokens=(512+2*28-1)/(2*28);
-            unsigned need[maxFoldTokens],tokOf[maxFoldTokens],nt=0,unionMask=0;
-            trace.begin(Stage::SendFoldPlan);
-            for(unsigned t=v;t<c.bs;t+=workers){
-                unsigned mask=0;
-                for(unsigned k=0;k<K;++k){
-                    unsigned id=unsigned(ReadGmBypassDCache(localIds+t*K+k));
-                    if(id<c.world*P)mask|=1U<<(id/(16*P));
-                }
-                need[nt]=mask;tokOf[nt]=t;nt++;unionMask|=mask;
-            }
-            trace.end(Stage::SendFoldPlan);
-            if(nt){
-                unsigned acquired=0,polled=0,pending=(1U<<nt)-1U,early=0,pollCursor=0;
-                bool firstWrite=true;
-                const auto foldStart=GetSystemCycle();
-                while(pending){
-                    if(GetSystemCycle()-foldStart>60000000000ULL)trap();
-                    bool newly=false;
-                    unsigned h=4;
-                    for(unsigned step=0;step<4;++step){
-                        const unsigned cand=(pollCursor+step)&3U;
-                        if((unionMask&(1U<<cand)) && !(acquired&(1U<<cand))){h=cand;break;}
-                    }
-                    if(h<4){
-                        pollCursor=(h+1U)&3U;
-                        const Stage hs=static_cast<Stage>(unsigned(Stage::FoldHost0)+h);
-                        if(!(polled&(1U<<h))){polled|=1U<<h;trace.begin(hs);}
-                        if(gw.returnCommitObserved(h,epoch)){
-                            trace.end(hs);trace.bytes(hs,epoch);
-                            acquired|=1U<<h;newly=true;
-                        }
-                    }
-                    if(newly)DataSyncBarrier<MemDsbT::DDR>();
-                    unsigned ready=0;
-                    for(unsigned k=0;k<nt;++k)if((pending&(1U<<k)) && !(need[k]&~acquired))ready|=1U<<k;
-                    if(!ready)continue;
-                    const bool last=(pending&~ready)==0;
-                    if(firstWrite)trace.begin(Stage::FoldFirstWrite);
-                    if(last)trace.begin(Stage::FoldLastWrite);
-                    for(unsigned k=0;k<nt;++k)if(ready&(1U<<k)){
-                        Simt::VF_CALL<foldOne<Network>>(Simt::Dim3{T},returns,stride,gw.l.header,localIds,(__gm__ bfloat16_t*)y,c,tokOf[k],need[k]);
-                        if(acquired!=unionMask)early++;
-                    }
-                    if(firstWrite){trace.end(Stage::FoldFirstWrite);firstWrite=false;}
-                    if(last)trace.end(Stage::FoldLastWrite);
-                    pending&=~ready;
-                }
-                trace.begin(Stage::FoldSplit);
-                trace.bytes(Stage::FoldSplit,(early<<16)|nt);
-                trace.end(Stage::FoldSplit);
-            }
+            if(c.schedule&SegmentedReturn)foldReady<true>(gw,epoch,localIds,y,trace);
+            else foldReady<false>(gw,epoch,localIds,y,trace);
         }else if constexpr(Chunks==1){
             // The old small-BS Fold distributes columns over all rows. The deferred reader
             // uses the row-strided Fold so its read set exactly matches its acquired hosts.
@@ -809,6 +834,9 @@ static void g64_launch_chunks(void* stream,uint8_t** p,G64::Shape c,uint8_t* sta
 }
 template<bool Network,bool Trace>
 static void g64_launch(void* stream,uint8_t** p,G64::Shape c,uint8_t* stamps){
+    constexpr unsigned required=G64::FlowNet|G64::DeferredPut|G64::EarlyFold;
+    if(!Network || c.bs<60 || !c.directReturn || c.inputMode!=4 || (c.schedule&required)!=required)
+        c.schedule&=~G64::SegmentedReturn;
     unsigned chunks=c.chunks?c.chunks:(c.bs<=10?8U:32U);
 #ifdef G64_RETURN_OVERLAP
     if(c.bs>=448 && (c.world*c.bs)%32==0 && chunks==32){

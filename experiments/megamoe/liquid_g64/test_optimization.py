@@ -45,6 +45,41 @@ def fixture(out,bs):
 
 
 class Optimization(unittest.TestCase):
+    def test_segment_oracle_counts_empty_tail_and_breaks_a_contiguous_put(self):
+        from optimization import segment_return_loads,segment_observations_match
+        ids=np.full((64,5,8),-1,np.int32)
+        ids[0,2,:2]=[12,13];ids[0,3,0]=12  # adjacent in the same rank's compact return buffer
+        ids[0,2,2]=160                     # host 1 has a head row but an empty tail
+        loads=segment_return_loads(ids)
+        self.assertEqual(loads["ReturnUDMA",1,0,0],(1,4160,1))
+        self.assertEqual(loads["ReturnUDMA",1,0,1],(1,4160,1))
+        self.assertEqual(loads["ReturnRoCE",16,0,0],(1,512+4160,1))
+        self.assertEqual(loads["ReturnRoCE",16,0,1],(0,0,0))
+        self.assertEqual(loads["ReturnRoCE",48,0,0],(0,512,1))
+        grouped={r:[{"args":{"stage":"GatewayHeadReady","epoch":3}}] for r in range(64)}
+        for aiv,segment,host in ((2,0,0),(2,0,1),(3,1,0)):
+            grouped[0].append({"args":dict(stage=f"Fold{'Head' if segment==0 else ''}Host{host}",
+                engine="AIV1" if aiv%2 else "AIV0",group=aiv//2,segment=segment,peer_host=host,epoch=3)})
+        self.assertTrue(segment_observations_match(ids,grouped))
+        grouped[0][-1]["args"]["segment"]=0
+        self.assertFalse(segment_observations_match(ids,grouped))
+
+    def test_segment_link_combines_early_host_wave_with_token_head_once(self):
+        from optimization import rank_trace,segment_return_loads
+        ids=np.full((64,4,8),-1,np.int32)
+        ids[:,0,0]=12;ids[:32,2,0]=12
+        loads=segment_return_loads(ids);links,hosts=traffic_counts(ids)
+        trace=[]
+        def emit(stage,begin,n):
+            args=dict(stage=stage,rank=1,engine="AIV0",group=0,transport="UDMA",peer_rank=0,qp=0,
+                      data_puts=n,data_bytes=4160*n)
+            trace.append(dict(name=stage,cat="UDMA",ts=begin,dur=1,args=args))
+        emit("ReturnUDMAFirst",1,2);emit("ReturnUDMAHead",4,2);emit("ReturnUDMA",6,2)
+        row=rank_trace(1,trace,4,links,hosts,schedule=64,segments=loads)[1][0]
+        self.assertEqual((row["段0设备B"],row["段0推导B"],row["段0设备PUT"],row["段0推导PUT"]),(16640,16640,4,4))
+        self.assertEqual((row["段1设备B"],row["段1推导B"],row["数据请求B(设备)"],row["提交标志B(协议)"]),(8320,8320,24960,64))
+        self.assertIsNone(row["等对端提交us"])
+
     def test_early_dispatch_requires_complete_posts_to_all_three_peers(self):
         from optimization import early_dispatch_lead
         rank = 17

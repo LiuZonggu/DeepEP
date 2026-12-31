@@ -34,8 +34,9 @@ def length(intervals):
 def traffic_counts(ids):
     # links[source, expert rank] counts each token only once at that destination.
     dst=physical_ids(ids)//P
-    seen=np.zeros((64,ids.shape[1],64),dtype=bool)
-    seen[np.arange(64)[:,None,None],np.arange(ids.shape[1])[None,:,None],dst]=True
+    seen=np.zeros((64,ids.shape[1],65),dtype=bool)
+    seen[np.arange(64)[:,None,None],np.arange(ids.shape[1])[None,:,None],np.where((dst>=0)&(dst<64),dst,64)]=True
+    seen=seen[:,:,:64]  # Invalid/padded TopK slots contribute to no rank.
     return seen.sum(1),seen.reshape(64,ids.shape[1],4,16).any(3).sum(1)
 
 
@@ -65,6 +66,47 @@ def direct_return_counts(ids):
                 rows=positions[src,contributes[src,:,lane],lane]
                 counts[ranks[lane],gateway]+=int(bool(len(rows)))+np.count_nonzero(np.diff(rows)!=1)
     return counts
+
+
+def segment_return_loads(ids):
+    """Count independent source-token halves, including PUT runs broken at the cut."""
+    bs=ids.shape[1]; cut=(bs+1)//2; header=((bs+1)*4+511)//512*512
+    loads={}
+    for segment,part in enumerate((ids[:,:cut],ids[:,cut:])):
+        links,_=traffic_counts(part)
+        puts=direct_return_counts(part)
+        for rank in range(64):
+            host=rank//16
+            for lane in range(16):
+                peer=16*host+lane
+                live=int(links[lane::16,rank].sum())
+                loads["ReturnUDMA",rank,peer,segment]=(live,4160*live,int(puts[rank,peer]))
+            for h in range(4):
+                peer=16*h+rank%16
+                live=int(links[peer,16*host:16*host+16].sum())
+                size=4160*live+(header if segment==0 else 0)
+                loads["ReturnRoCE",rank,peer,segment]=(live,size,int(size>0))
+    return loads
+
+
+def segment_observations_match(ids,grouped):
+    """A source AIV must acquire exactly the (token segment, host) pairs it reads."""
+    bs=ids.shape[1];cut=(bs+1)//2
+    hosts=physical_ids(ids)//(16*P)
+    for rank in range(64):
+        expected=set()
+        for token in range(bs):
+            for host in hosts[rank,token]:
+                if 0<=host<4:expected.add((token%56,int(token>=cut),int(host)))
+        actual=set();epochs=set()
+        for event in grouped[rank]:
+            a=event["args"]
+            if a["stage"] in ("GatewayHeadReady","GatewayTailReady"):epochs.add(a["epoch"])
+            if a["stage"].startswith(("FoldHeadHost","FoldHost")):
+                actual.add((2*a["group"]+int(a["engine"]=="AIV1"),a["segment"],a["peer_host"]))
+                epochs.add(a["epoch"])
+        if actual!=expected or len(epochs)!=1 or 0 in epochs:return False
+    return True
 
 
 def input_counts(ids,mode,schedule=0):
@@ -128,7 +170,7 @@ def early_dispatch_lead(rank, events, by_stage):
     return lead
 
 
-def rank_trace(rank,events,bs,links,hosts,direct=None,inputs=None,schedule=0):
+def rank_trace(rank,events,bs,links,hosts,direct=None,inputs=None,schedule=0,segments=None):
     groups=defaultdict(list); by_stage={}
     cube=[]; net=[]; peer_wait=[]; barrier=[]; cube_tail=[]; early_net=[]; first_combine=[]; tail_combine=[]
     for e in events:
@@ -173,12 +215,29 @@ def rank_trace(rank,events,bs,links,hosts,direct=None,inputs=None,schedule=0):
             gets=0;flags=32 if a["transport"]=="UDMA" else 4
         if direct is not None and stage=="ReturnUDMA":
             slots=live;predicted=live*4160;requests=int(direct[rank,peer])
+        segmented=segments is not None and stage in ("ReturnUDMA","ReturnRoCE")
+        split={}
+        if segmented:
+            head=by_stage[stage+"Head",peer]
+            if (head["args"]["group"],head["args"]["engine"])!=(a["group"],a["engine"]) or head["ts"]+head["dur"]>e["ts"]+1.e-8:
+                raise ValueError("Return segment order or queue owner changed")
+            live=slots=predicted=requests=0
+            for i,event in enumerate((head,e)):
+                n,b,p=segments[stage,rank,peer,i]
+                extra=early if i==0 else None
+                issued=event["args"]
+                split[f"段{i}设备B"]=issued["data_bytes"]+(extra["args"]["data_bytes"] if extra else 0)
+                split[f"段{i}设备PUT"]=issued["data_puts"]+(extra["args"]["data_puts"] if extra else 0)
+                split[f"段{i}推导B"]=b;split[f"段{i}推导PUT"]=p
+                split[f"段{i}投递结束us"]=event["ts"]+event["dur"]
+                live+=n;slots+=n;predicted+=b;requests+=p
+            size+=head["args"]["data_bytes"];dur+=head["dur"];flags*=2
         input_credit=stage=="InputMetaRoCE" or (schedule&8 and stage=="DispatchRoCE" and inputs is None)
         reuse=by_stage.get(("InputCredit" if input_credit else "ReturnCredit",peer)) if input_credit or stage=="ReturnRoCE" else None
         if input_credit and stage=="DispatchRoCE" and reuse:flags+=4
         if stage=="ReturnRoCE" and reuse:flags+=4
         wait=by_stage.get(("Wait"+stage,peer))
-        if wait is None and not (stage=="DispatchUDMA" and schedule&1):
+        if wait is None and not ((stage=="DispatchUDMA" and schedule&1) or (segmented and stage=="ReturnUDMA")):
             raise ValueError(f"Missing wait for {stage}, rank {rank}, peer {peer}")
         drain=by_stage.get(("InputNetDrain",peer)) if stage=="InputTailRoCE" else None
         posted=bool(schedule&8 and (stage in ("DispatchRoCE","InputTailRoCE","InputMetaRoCE","InputMetaUDMA","ReturnUDMA","ReturnRoCE")
@@ -199,8 +258,12 @@ def rank_trace(rank,events,bs,links,hosts,direct=None,inputs=None,schedule=0):
             "提交区间us":dur if posted else None,"该队列整轮最终回收us":final["dur"] if final else None,"发送计时范围":
             ("仅提交；整轮回收另列" if posted else "仅提交" if schedule&1 and stage=="DispatchRoCE" else "提交与分离回收" if drain or (early and schedule&1) else "提交和本地完成"),
             "本机源预取GET字节":pre["args"]["data_bytes"] if pre else 0,"本机源预取推导B":inputs[get_stage,rank,peer] if pre else 0,"本机源预取提交us":pre["dur"] if pre else 0,
-            "最终回收us":drain["dur"] if drain else 0,"等对端提交us":wait["dur"] if wait else 0,
+            "最终回收us":drain["dur"] if drain else 0,"等对端提交us":wait["dur"] if wait else (None if segmented else 0),
             "请求字节/提交及quiet GB/s":None if posted or not dur or (schedule&1 and (stage in ("DispatchRoCE","InputTailRoCE") or early)) else size/(1000*dur)})
+        if segments is not None:
+            for i in range(2):
+                for col in ("设备B","设备PUT","推导B","推导PUT","投递结束us"):
+                    key=f"段{i}{col}";transfers[-1][key]=split.get(key)
     # These intervals share this rank's time axis. Do not sum parallel core times.
     c,n=length(cube),length(net)
     overlap=max(0.,min(c,n,c+n-length(cube+net)))
@@ -263,7 +326,8 @@ def write_case(folder,result):
     mode=result.get('input_mode',0)
     schedule=result.get('schedule',0)
     inputs=input_counts(ids,mode,schedule) if mode else None
-    direct=direct_return_counts(ids) if result.get("direct_return") else None
+    segments=segment_return_loads(ids) if schedule&64 else None
+    direct=direct_return_counts(ids) if result.get("direct_return") and segments is None else None
     doc=json.loads((folder/"pipeline.json").read_text())
     meta=doc["otherData"]; grouped=defaultdict(list)
     for e in doc["traceEvents"]:
@@ -282,7 +346,7 @@ def write_case(folder,result):
     slotloads=[np.bincount(x.ravel(),minlength=64*P).reshape(64,P) for x in halves]
     ranks=[]; stages=[]; transfers=[]
     for rank,p in enumerate(details):
-        st,tr,t=rank_trace(rank,grouped[rank],bs,links,hosts,direct,inputs,schedule)
+        st,tr,t=rank_trace(rank,grouped[rank],bs,links,hosts,direct,inputs,schedule,segments)
         expected=36+18*(int(mode>0)+int(mode>=3))
         if len(tr)!=expected:raise ValueError(f"EP64 rank {rank}: expected {expected} non-self gateway phases, got {len(tr)}")
         stages.extend(st); transfers.extend(tr)
@@ -303,10 +367,15 @@ def write_case(folder,result):
     write_table(folder/"links.csv",transfers)
     bulk=lambda transport:sum(row["数据请求B(设备)"] for row in transfers if row["传输"]==transport)
     byte_ok=all(x["数据请求B(设备)"]==x["数据请求B(推导)"] and x["本机源预取GET字节"]==x["本机源预取推导B"] for x in transfers)
+    if segments is not None:
+        result["return_segment_puts_match"]=all(x[f"段{i}设备{col}"]==x[f"段{i}推导{col}"]
+            for x in transfers if x["阶段"] in ("ReturnUDMA","ReturnRoCE") for i in range(2) for col in ("B","PUT"))
+        result["return_segment_observations_match"]=segment_observations_match(ids,grouped)
+        byte_ok=byte_ok and result["return_segment_puts_match"]
     tail=max(ranks,key=lambda r:r["保留三次均值us"])
     hotspot=max((s for s in stages if s["rank"]==tail["rank"] and not s["阶段ID"].startswith("Wait")),
                 key=lambda s:s["区间并集us"])
-    waiting=max((x for x in transfers if x["发送rank"]==tail["rank"]),key=lambda x:x["等对端提交us"])
+    waiting=max((x for x in transfers if x["发送rank"]==tail["rank"] and x["等对端提交us"] is not None),key=lambda x:x["等对端提交us"])
     summary={"BS":bs,"负载":result["load"],"明细目录":folder.name,"目标us":result["target_us"],"验收均值us":result["mean_us"],
         "超目标us(负值为余量)":result["mean_us"]-result["target_us"],
         "正式第4/5/6次最慢rank":" / ".join(",".join(map(str,c["slowest_ranks"])) for c in calls[3:]),

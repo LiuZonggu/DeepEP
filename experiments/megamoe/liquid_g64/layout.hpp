@@ -12,7 +12,8 @@ inline int physicalId(int logical,unsigned source,unsigned world){
     if(unsigned(logical)==(source^1U)*E)return source*P+E;
     return (unsigned(logical)/E)*P+unsigned(logical)%E;
 }
-enum Schedule : unsigned { FlowNet=1U, FlowMath=2U, DeferredPut=8U, EarlyDispatch=16U, EarlyFold=32U };
+enum Schedule : unsigned { FlowNet=1U, FlowMath=2U, DeferredPut=8U, EarlyDispatch=16U, EarlyFold=32U,
+                           SegmentedReturn=64U };
 struct Shape { uint32_t world, rank, bs, capacity, cores, weights, directReturn, inputMode, schedule, chunks; };
 #ifdef __NPU_DEVICE__
 #define G64_HD __aicore__ inline
@@ -49,8 +50,22 @@ struct Layout {
 };
 struct GatewayLayout {
     static constexpr unsigned flagStride=512;
-    G64_HD uint64_t returnCommit(unsigned h) const {return flags+(3*16+h)*flagStride;}
+    // Reuse the unused second half of each mailbox for the head epoch. The
+    // tail uses the original completion word, including at final retirement.
+    G64_HD uint64_t localReturnCommit(unsigned lane,bool head) const {
+        return flags+(2*16+lane)*flagStride+(head?flagStride/2:0);
+    }
+    G64_HD uint64_t returnCommit(unsigned h,bool head=false) const {
+        return flags+(3*16+h)*flagStride+(head?flagStride/2:0);
+    }
+    G64_HD static unsigned tokenCut(unsigned bs){return (bs+1)/2;}
     struct Transfer { uint64_t src,dst; unsigned len; };
+    G64_HD Transfer returnPart(unsigned rank,unsigned host,unsigned headRows,unsigned totalRows,bool head) const {
+        const unsigned split=header+headRows*(H+64);
+        const unsigned offset=head?0:split;
+        return {finalPacket(host,rank/16)+offset,returns+(rank/16)*packedStride+offset,
+                head?split:(totalRows-headRows)*(H+64)};
+    }
     G64_HD static bool local(unsigned phase){return phase==1||phase==2;}
     G64_HD static unsigned sourceSlot(unsigned r){return r%16*4+r/16;}
     G64_HD static unsigned peer(unsigned phase,unsigned r,unsigned v){return local(phase)?r/16*16+v:v*16+r%16;}

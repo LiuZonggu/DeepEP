@@ -4,7 +4,7 @@ set -eo pipefail
 d=$(cd "$(dirname "$0")" && pwd); o=${1:?supply an output directory}; mkdir -p "$o"
 source "${ASCEND_HOME_PATH:-/usr/local/Ascend/cann}/set_env.sh"
 src=pack42_sim.cpp; options=()
-case ${2:-} in --metadata-wqe) src=metadata_wqe_sim.cpp ;; --early-dispatch) src=early_dispatch_sim.cpp ;; --send-owner) src=send_owner_sim.cpp ;; --handoff) src=flow_sim.cpp;options=(--handoff) ;; --flow) src=flow_sim.cpp ;; "") ;; *) echo "expected --metadata-wqe, --early-dispatch, --flow, --handoff, --send-owner or no option" >&2;exit 2 ;; esac
+case ${2:-} in --metadata-wqe) src=metadata_wqe_sim.cpp ;; --early-dispatch) src=early_dispatch_sim.cpp ;; --send-owner) src=send_owner_sim.cpp ;; --return-segments) src=return_segment_sim.cpp ;; --handoff) src=flow_sim.cpp;options=(--handoff) ;; --flow) src=flow_sim.cpp ;; "") ;; *) echo "expected --metadata-wqe, --early-dispatch, --flow, --handoff, --send-owner, --return-segments or no option" >&2;exit 2 ;; esac
 a=$ASCEND_HOME_PATH; cc="$a/tools/bisheng_compiler/bin/bisheng"; model="$a/tools/simulator/dav_3510/lib"
 pkg=$(python3.11 -c 'import sysconfig;print(sysconfig.get_path("purelib")+"/deep_ep")')
 sdk=${SHMEM_ROOT:-$pkg/_kernel_src/shmem}
@@ -22,4 +22,3 @@ o=$(cd "$o" && pwd); cd "$o"
 "$cc" --cce-fatobj-link verify.o -Wl,--no-as-needed -L"$model" -lruntime_camodel -lnpu_drv_camodel \
     -L"$a/lib64" -lascendcl -lruntime -lstdc++ -ldl -o verify
 LD_LIBRARY_PATH="$model:$a/lib64:${LD_LIBRARY_PATH:-}" ./verify "${options[@]}"
-

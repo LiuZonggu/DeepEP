@@ -4,10 +4,39 @@
 #include <cassert>
 #include <cstdio>
 #include <map>
+#include <set>
 
 using namespace G64;
 using Memory=std::array<std::map<uint64_t,unsigned>,64>;
+static void testReturnSegments(){
+    for(unsigned bs:{60U,61U,448U,511U,512U}){
+        Shape c{64,0,bs,512,28,0,1,4,FlowNet|DeferredPut|EarlyFold};GatewayLayout whole(c);
+        c.schedule|=SegmentedReturn;GatewayLayout g(c);
+        assert(g.bytes==whole.bytes && g.returns==whole.returns && g.header==whole.header);
+        std::set<uint64_t> flags;
+        for(bool head:{true,false}){
+            for(unsigned lane=0;lane<16;++lane){
+                auto at=g.localReturnCommit(lane,head);assert(at%32==0 && flags.insert(at/32).second);
+            }
+            for(unsigned h=0;h<4;++h){
+                auto at=g.returnCommit(h,head);assert(at%32==0 && at+4<=g.control && flags.insert(at/32).second);
+            }
+        }
+        const unsigned cut=g.tokenCut(bs);
+        assert(cut+(bs/2)==bs);
+        for(unsigned rank=0;rank<64;++rank)for(unsigned host=0;host<4;++host){
+            for(unsigned a:{0U,1U,cut*K})for(unsigned b:{0U,1U,(bs-cut)*K}){
+                auto head=g.returnPart(rank,host,a,a+b,true),tail=g.returnPart(rank,host,a,a+b,false);
+                assert(head.src==g.finalPacket(host,rank/16) && head.dst==g.returns+(rank/16)*g.packedStride);
+                assert(tail.src==head.src+head.len && tail.dst==head.dst+head.len);
+                assert(head.len==g.header+a*(H+64) && tail.len==b*(H+64));
+                assert(tail.src+tail.len<=head.src+g.packedStride && tail.dst+tail.len<=head.dst+g.packedStride);
+            }
+        }
+    }
+}
 int main(){
+    testReturnSegments();
     for(unsigned src=0;src<64;++src)for(int id=0;id<int(64*E);++id){
         int dst=physicalId(id,src,64);
         unsigned rank=dst/P,slot=dst%P;

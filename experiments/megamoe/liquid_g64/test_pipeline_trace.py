@@ -1,4 +1,5 @@
 import json
+import csv
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +11,39 @@ from pipeline_trace import describe, write_trace
 
 
 class PipelineTrace(unittest.TestCase):
+    def test_segment_trace_decodes_payload_counts_and_both_host_commits(self):
+        names=["RoutedFC1","FC2","DirectDirectory","FoldBF16","FoldHeadWrites","FoldTailWrites",
+               "ReturnUDMAHead","ReturnUDMA","GatewayHeadReady","GatewayTailReady","ReturnRoCEHead","ReturnRoCE",
+               "FoldHeadHost0","FoldHost0"]
+        stamps=np.zeros((1,84,len(names),3),np.int64)
+        def stamp(lane,stage,words=0):
+            i=names.index(stage);stamps[0,lane,i]=(120+2*i,121+2*i,words)
+        for lane in range(84):
+            stamp(lane,"FC2");stamp(lane,"RoutedFC1")
+        stamp(1,"DirectDirectory")
+        for v in range(56):
+            lane=3*(v//2)+1+v%2
+            tokens=list(range(v,60,56));stamp(lane,"FoldBF16",len(tokens)<<16)
+            for stage,n in (("FoldHeadWrites",sum(t<30 for t in tokens)),("FoldTailWrites",sum(t>=30 for t in tokens))):
+                if n:stamp(lane,stage,n)
+            if v<16:
+                for stage in ("ReturnUDMAHead","ReturnUDMA"):stamp(lane,stage,(2<<32)|8320 if v else 0)
+            if v<4:
+                for stage in ("ReturnRoCEHead","ReturnRoCE"):stamp(lane,stage,(1<<32)|512 if v else 0)
+                for stage in ("GatewayHeadReady","GatewayTailReady"):stamp(lane,stage,7)
+        stamp(1,"FoldHeadHost0",7);stamp(1,"FoldHost0",7)
+        with tempfile.TemporaryDirectory() as folder:
+            args=dict(bs=60,load="balanced",schedule=121,cycles_per_us=1,reference=100,release_skew=0)
+            clocks=np.array([[0,0,90,105,1]])
+            write_trace(folder,names,stamps,clocks,**args)
+            events=json.loads((Path(folder)/"pipeline.json").read_text())["traceEvents"]
+            descriptor=next(e["args"] for e in events if e.get("args",{}).get("stage")=="ReturnUDMAHead" and e["args"]["peer_rank"]==1)
+            self.assertEqual((descriptor["segment"],descriptor["data_puts"],descriptor["data_bytes"]),(0,2,8320))
+            with (Path(folder)/"fold_observations.csv").open() as f:
+                self.assertEqual([(r["segment"],r["epoch"]) for r in csv.DictReader(f)],[("0","7"),("1","7")])
+            stamps[0,1,names.index("FoldHeadWrites"),2]=0
+            with self.assertRaisesRegex(ValueError,"coverage"):write_trace(folder,names,stamps,clocks,**args)
+
     def test_shared_clock_and_actual_lanes(self):
         # Synthetic device counters only for testing the exporter. Rank 1 starts
         # two us late; normalizing each rank to its own first event would erase it.
