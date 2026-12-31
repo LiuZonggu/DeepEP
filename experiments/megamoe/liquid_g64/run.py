@@ -68,14 +68,15 @@ def timing(plan,forward,stream,x,s,out):
         (pair[1]+clock.offset_cycles-ref)/clock.cycles_per_us for pair,ref in zip(local_releases,reference)])
 
 
-def pipeline(plan,stream,x,s,idx,probs,w1,w2,smooth,y,out,load,pmu):
+def pipeline(plan,stream,x,s,idx,probs,w1,w2,smooth,y,out,load,pmu,schedule=None):
     from pipeline_trace import write_trace
     clock=plan.clock
+    sched=plan.schedule if schedule is None else schedule
     plan.lib.g64_trace_stages.restype=C.c_char_p
     names=plan.lib.g64_trace_stages().decode().split()
     markers=torch.zeros((plan.cores*3,len(names),plan.lib.g64_trace_record_words()),dtype=torch.int64,device=plan.device)
     traced_y=torch.empty_like(y)
-    launch=plan.prepare(x,s,idx,probs,w1,w2,smooth,traced_y,stamps=markers)
+    launch=plan.prepare(x,s,idx,probs,w1,w2,smooth,traced_y,stamps=markers,schedule=sched)
     graph,deadlines,stamps=prepared_graph(plan,launch,stream,x,s,1)
     profile=nullcontext()
     if pmu:
@@ -100,7 +101,7 @@ def pipeline(plan,stream,x,s,idx,probs,w1,w2,smooth,y,out,load,pmu):
     if not plan.rank:
         raw=ranks.cpu().numpy().reshape(plan.world,-1)
         write_trace(out,names,raw[:,5:].reshape(plan.world,*markers.shape),raw[:,:5],
-                    bs=len(x),load=load,schedule=plan.schedule,cycles_per_us=clock.cycles_per_us,reference=reference[0],release_skew=skew)
+                    bs=len(x),load=load,schedule=sched,cycles_per_us=clock.cycles_per_us,reference=reference[0],release_skew=skew)
     return matches
 
 
@@ -124,6 +125,8 @@ def init_timing(plan,a):
     plan.flush_buffers.append(torch.empty(plan.cores*2,dtype=torch.int64,device=plan.device))
 
 
+EARLY_FOLD = 32
+
 def run(args):
     rank=dist.get_rank(); w=dist.get_world_size()
     out=args.out;out.mkdir(parents=True,exist_ok=True)
@@ -133,13 +136,21 @@ def run(args):
         from optimization import node_info
         nodes=[None]*w
         dist.all_gather_object(nodes,node_info(args.library) if rank%16==0 else None)
-        if rank==0:
-            manifest=dict(nodes=[n for n in nodes if n],bs=args.bs,loads=args.loads,ep=w,direct_return=plan.direct_return,input_mode=plan.input_mode,schedule=plan.schedule,
-                H=H,I=I,topk=8,cores=plan.cores,defer_send=bool(plan.schedule&8),accuracy_only=args.accuracy_only,pmu_requested=args.pmu,
-                ab=args.ab,capacity=capacity,stage_check=args.stage_check,chunks=getattr(plan,"chunks",0),settings={key:os.environ.get(key,"0") for key in
-                    ("G64_WEIGHT_FRAME","G64_SPLIT_DECODE","G64_RETURN_OVERLAP","G64_CHUNKS","G64_NO_FLOW_MATH")},
+    arms=[(None,plan.schedule)] if not args.fold_ab else [("A",plan.schedule & ~EARLY_FOLD),("B",plan.schedule | EARLY_FOLD)]
+    if args.fold_ab and os.getenv("G64_FOLD_AB_ORDER","AB")=="BA":arms=arms[::-1]
+    arm_dirs={name or "": (out if name is None else out/name) for name,_ in arms}
+    for name,sched in arms:
+        d=arm_dirs[name or ""];d.mkdir(parents=True,exist_ok=True)
+        if w==64 and rank==0:
+            settings={key:os.environ.get(key,"0") for key in
+                ("G64_WEIGHT_FRAME","G64_SPLIT_DECODE","G64_RETURN_OVERLAP","G64_CHUNKS","G64_NO_FLOW_MATH","G64_EARLY_FOLD")}
+            settings["G64_EARLY_FOLD"]="1" if sched&EARLY_FOLD else "0"
+            manifest=dict(nodes=[n for n in nodes if n],bs=args.bs,loads=args.loads,ep=w,direct_return=plan.direct_return,input_mode=plan.input_mode,schedule=sched,
+                H=H,I=I,topk=8,cores=plan.cores,defer_send=bool(sched&8),accuracy_only=args.accuracy_only,pmu_requested=args.pmu,
+                ab=args.ab,capacity=capacity,stage_check=args.stage_check,chunks=getattr(plan,"chunks",0),fold_ab=args.fold_ab,fold_arm=name,
+                early_fold=bool(sched&EARLY_FOLD),settings=settings,
                 calls_per_replay=0 if args.accuracy_only else 6,retained_calls=[] if args.accuracy_only else [4,5,6],routes=str(args.routes) if args.routes else "synthetic:20261229")
-            (out/"run_manifest.json").write_text(json.dumps(manifest,indent=2))
+            (d/"run_manifest.json").write_text(json.dumps(manifest,indent=2))
     if rank==0:print("Peer windows ready",flush=True)
     torch.npu.matmul.allow_hf32=False
     r1,w1=make_pack(H,2*I,rank,dev,4177)
@@ -147,9 +158,8 @@ def run(args):
     primary_smooth=(.5+(torch.arange(E)[:,None]*3+torch.arange(I)[None,:]+rank).remainder(23).float()/24).to(dev)
     smooth=with_replica(primary_smooth)
     stream=torch.npu.Stream()
-    # The A5 clock calibration uses the same gateway QPs as the measured run.
     if not args.accuracy_only or args.stage_check:init_timing(plan,args)
-    results=[]; overview=[]
+    results={name or "":[] for name,_ in arms};overviews={name or "":[] for name,_ in arms}
     for bs in args.bs:
         for name in args.loads:
             ids=generate(w,bs,name) if not (args.routes and name=="p99") else __import__('numpy').load(args.routes/f"ep{w}-bs{bs}.npy",allow_pickle=False)
@@ -162,100 +172,101 @@ def run(args):
             inputs=all_inputs(bs,ids,rank,dev)
             x,s,idx,probs=(v[rank].contiguous() for v in inputs)
             y=torch.empty((bs,H),dtype=torch.bfloat16,device=dev)
-            forward=plan.prepare(x,s,idx,probs,w1,w2,smooth,y)
             ref=expected(inputs,r1,r2,primary_smooth,rank)
             dist.barrier()
             if rank==0:print(f"Golden ready: BS{bs} {name}",flush=True)
-            forward();torch.npu.synchronize()
-            graph=torch.npu.NPUGraph()
-            with torch.npu.graph(graph,stream=stream):forward()
-            y.fill_(float('nan'));torch.npu.synchronize();graph.replay();torch.npu.synchronize()
-            starts=plan.slot_starts.cpu().tolist()
-            slot_rows=[end-start for start,end in zip(starts,starts[1:])]
-            delta=y.float()-ref.float()
-            per=dict(rank=rank,slot_rows=slot_rows,rows_match=starts[0]==0 and slot_rows==metrics["expert_received_rows"][rank],
-                     different=int((y!=ref).sum()),max_abs=float(delta.abs().max()),
-                     rel_rmse=float(delta.norm()/ref.float().norm().clamp_min(1e-30)),
-                     finite=bool(y.isfinite().all() and ref.isfinite().all()))
-            if per["different"]:
-                # Preserve one value from this accuracy replay before timing overwrites y.
-                index = int(torch.nonzero((y != ref).reshape(-1), as_tuple=False)[0, 0])
-                token, channel = divmod(index, H)
-                per["first_output_difference"] = {
-                    "token": token, "channel": channel,
-                    "actual_bf16_bits": int(y[token, channel].view(torch.int16)) & 65535,
-                    "golden_bf16_bits": int(ref[token, channel].view(torch.int16)) & 65535,
-                }
-            if args.stage_check:
-                per["max_abs"] = per["max_abs"] if math.isfinite(per["max_abs"]) else None
-                per["rel_rmse"] = per["rel_rmse"] if math.isfinite(per["rel_rmse"]) else None
-                from stage_check import diagnose
-                # Read the same replay used for accuracy before any other forward can reuse scratch.
-                per["stage_check"] = diagnose(plan, inputs, ids, metrics["expert_received_rows"][rank],
-                                               r1, r2, smooth, y, ref)
-            if not args.accuracy_only:
-                per.update(timing(plan,forward,stream,x,s,out/f"bs{bs}-{name}"/f"rank{rank:02d}"))
-                if w==64:
-                    per['trace_matches_plain']=pipeline(plan,stream,x,s,idx,probs,w1,w2,smooth,y,
-                                                       out/f"bs{bs}-{name}",name,args.pmu)
-                    if args.pmu:
-                        pmu_dir=out/f"bs{bs}-{name}"/f"pmu-{args.pmu}"/f"rank{rank:02d}"
-                        per["pmu_native_tables"]=[str(t.relative_to(out)) for pat in ("kernel_details.csv","op_summary*.csv")
-                                                  for t in sorted(pmu_dir.rglob(pat))]
-            details=[None]*w;dist.all_gather_object(details,per);graph.reset()
-            acc=all(p["finite"] and p["different"]==0 for p in details)
-            result=dict(ep=w,bs=bs,load=name,direct_return=plan.direct_return,input_mode=plan.input_mode,schedule=plan.schedule,chunks=getattr(plan,"chunks",0),target_us=TARGET[bs],accuracy=acc,
-                        different=sum(p["different"] for p in details),routing=metrics,ranks=details)
-            if not args.accuracy_only:
-                times=[max(p["us"][j] for p in details) for j in range(6)]
-                result.update(max_rank_us=times,mean_us=sum(times[3:])/3)
+            for arm_name,sched in arms:
+                key=arm_name or ""; d=arm_dirs[key]
+                forward=plan.prepare(x,s,idx,probs,w1,w2,smooth,y,schedule=sched)
+                forward();torch.npu.synchronize()
+                graph=torch.npu.NPUGraph()
+                with torch.npu.graph(graph,stream=stream):forward()
+                y.fill_(float('nan'));torch.npu.synchronize();graph.replay();torch.npu.synchronize()
+                starts=plan.slot_starts.cpu().tolist()
+                slot_rows=[end-start for start,end in zip(starts,starts[1:])]
+                delta=y.float()-ref.float()
+                per=dict(rank=rank,slot_rows=slot_rows,rows_match=starts[0]==0 and slot_rows==metrics["expert_received_rows"][rank],
+                         different=int((y!=ref).sum()),max_abs=float(delta.abs().max()),
+                         rel_rmse=float(delta.norm()/ref.float().norm().clamp_min(1e-30)),
+                         finite=bool(y.isfinite().all() and ref.isfinite().all()))
+                if per["different"]:
+                    index = int(torch.nonzero((y != ref).reshape(-1), as_tuple=False)[0, 0])
+                    token, channel = divmod(index, H)
+                    per["first_output_difference"] = {
+                        "token": token, "channel": channel,
+                        "actual_bf16_bits": int(y[token, channel].view(torch.int16)) & 65535,
+                        "golden_bf16_bits": int(ref[token, channel].view(torch.int16)) & 65535,
+                    }
+                if args.stage_check:
+                    per["max_abs"] = per["max_abs"] if math.isfinite(per["max_abs"]) else None
+                    per["rel_rmse"] = per["rel_rmse"] if math.isfinite(per["rel_rmse"]) else None
+                    from stage_check import diagnose
+                    per["stage_check"] = diagnose(plan, inputs, ids, metrics["expert_received_rows"][rank],
+                                                   r1, r2, smooth, y, ref)
+                if not args.accuracy_only:
+                    per.update(timing(plan,forward,stream,x,s,d/f"bs{bs}-{name}"/f"rank{rank:02d}"))
+                    if w==64:
+                        per['trace_matches_plain']=pipeline(plan,stream,x,s,idx,probs,w1,w2,smooth,y,
+                                                           d/f"bs{bs}-{name}",name,args.pmu,schedule=sched)
+                        if args.pmu:
+                            pmu_dir=d/f"bs{bs}-{name}"/f"pmu-{args.pmu}"/f"rank{rank:02d}"
+                            per["pmu_native_tables"]=[str(t.relative_to(d)) for pat in ("kernel_details.csv","op_summary*.csv")
+                                                      for t in sorted(pmu_dir.rglob(pat))]
+                details=[None]*w;dist.all_gather_object(details,per);graph.reset()
+                acc=all(p["finite"] and p["different"]==0 for p in details)
+                result=dict(ep=w,bs=bs,load=name,direct_return=plan.direct_return,input_mode=plan.input_mode,schedule=sched,chunks=getattr(plan,"chunks",0),target_us=TARGET[bs],accuracy=acc,
+                            different=sum(p["different"] for p in details),routing=metrics,ranks=details)
+                if args.fold_ab:
+                    result["fold_arm"]=arm_name;result["early_fold"]=bool(sched&EARLY_FOLD)
+                if not args.accuracy_only:
+                    times=[max(p["us"][j] for p in details) for j in range(6)]
+                    result.update(max_rank_us=times,mean_us=sum(times[3:])/3)
+                    if not rank:
+                        for j,t in enumerate(times):
+                            print(f"EP{w} BS{bs} {name}{' '+arm_name if arm_name else ''} call {j+1}: max_rank={t:.3f} us "
+                                  f"({'retained' if j>=3 else 'warmup'})",flush=True)
+                result["expert_rows"]=sum(sum(p["slot_rows"]) for p in details)
+                result["replica_rows"]=sum(p["slot_rows"][-1] for p in details)
+                result["routing_matches_device"]=all(p["rows_match"] for p in details) and result["expert_rows"]==w*bs*8
+                result['target_met']=(result['mean_us']<=TARGET[bs]) if w==64 and not args.accuracy_only else None
+                result['passed']=acc and result['routing_matches_device'] and (name!='p99' or not metrics['outside_bounds']) and result['target_met'] is not False
+                if 'trace_matches_plain' in per:
+                    result['pipeline_trace']=f"bs{bs}-{name}/pipeline.json"
+                    result['pipeline_overview']=f"bs{bs}-{name}/pipeline.svg"
+                    result['trace_matches_plain']=all(p['trace_matches_plain'] for p in details)
+                    result['passed'] &= result['trace_matches_plain']
+                if w==64 and not args.accuracy_only and rank==0:
+                    import numpy as np
+                    from optimization import write_case,write_table
+                    case=d/f"bs{bs}-{name}"
+                    np.save(case/"routes.npy",ids,allow_pickle=False)
+                    result["native_calls"],row=write_case(case,result)
+                    if args.pmu:result["pmu_requested"]=args.pmu
+                    result["gateway_bytes_match"]=row["请求字节吻合"]
+                    result['passed'] &= result["gateway_bytes_match"]
+                    overviews[key].append(row);write_table(d/"optimization.csv",overviews[key])
+                if args.stage_check:
+                    result["stages_match"] = all(p["stage_check"]["first_failed"] is None for p in details)
+                    from collections import Counter
+                    result["first_failed_by_rank_count"] = dict(Counter(p["stage_check"]["first_failed"] or "pass"
+                                                                       for p in details))
+                    result["passed"] &= result["stages_match"]
+                results[key].append(result)
                 if not rank:
-                    for j,t in enumerate(times):
-                        print(f"EP{w} BS{bs} {name} call {j+1}: max_rank={t:.3f} us "
-                              f"({'retained' if j>=3 else 'warmup'})",flush=True)
-            result["expert_rows"]=sum(sum(p["slot_rows"]) for p in details)
-            result["replica_rows"]=sum(p["slot_rows"][-1] for p in details)
-            result["routing_matches_device"]=all(p["rows_match"] for p in details) and result["expert_rows"]==w*bs*8
-            result['target_met']=(result['mean_us']<=TARGET[bs]) if w==64 and not args.accuracy_only else None
-            result['passed']=acc and result['routing_matches_device'] and (name!='p99' or not metrics['outside_bounds']) and result['target_met'] is not False
-            if 'trace_matches_plain' in per:
-                result['pipeline_trace']=f"bs{bs}-{name}/pipeline.json"
-                result['pipeline_overview']=f"bs{bs}-{name}/pipeline.svg"
-                result['trace_matches_plain']=all(p['trace_matches_plain'] for p in details)
-                result['passed'] &= result['trace_matches_plain']
-            if w==64 and not args.accuracy_only and rank==0:
-                import numpy as np
-                from optimization import write_case,write_table
-                case=out/f"bs{bs}-{name}"
-                np.save(case/"routes.npy",ids,allow_pickle=False)
-                result["native_calls"],row=write_case(case,result)
-                if args.pmu:result["pmu_requested"]=args.pmu
-                result["gateway_bytes_match"]=row["请求字节吻合"]
-                result['passed'] &= result["gateway_bytes_match"]
-                overview.append(row);write_table(out/"optimization.csv",overview)
-            if args.stage_check:
-                result["stages_match"] = all(p["stage_check"]["first_failed"] is None for p in details)
-                from collections import Counter
-                result["first_failed_by_rank_count"] = dict(Counter(p["stage_check"]["first_failed"] or "pass"
-                                                                   for p in details))
-                result["passed"] &= result["stages_match"]
-            results.append(result)
-            if not rank:
-                (out/'results.json').write_text(json.dumps(results,indent=2,allow_nan=False))
-                print({k:v for k,v in result.items() if k not in ('ranks','routing','native_calls')},flush=True)
-            if args.stage_check and not result["passed"]:
-                plan.close()
-                return False
+                    (d/'results.json').write_text(json.dumps(results[key],indent=2,allow_nan=False))
+                    print({k:v for k,v in result.items() if k not in ('ranks','routing','native_calls')},flush=True)
+                if args.stage_check and not result["passed"]:
+                    plan.close()
+                    return False
     plan.close()
     def accept(r):
         if not args.ab:return r["passed"]
         return (r["accuracy"] and r["routing_matches_device"] and
                 (r["load"]!="p99" or not r["routing"]["outside_bounds"]) and
                 r.get("trace_matches_plain",True) and r.get("gateway_bytes_match",True))
-    flags=[all(map(accept,results))]
+    flags=[all(map(accept,[r for lst in results.values() for r in lst]))]
     dist.broadcast_object_list(flags,src=0)
     return flags[0]
-
 
 if __name__=='__main__':
     p=argparse.ArgumentParser()
@@ -263,6 +274,7 @@ if __name__=='__main__':
     p.add_argument('--bs',type=int,nargs='+',choices=TARGET,default=list(TARGET))
     p.add_argument('--loads',nargs='+',choices=['balanced','p99'],default=['balanced','p99'])
     p.add_argument("--ab",action="store_true",help="Keep target misses in results, but only fail the A/B process for correctness, protocol, or execution errors")
+    p.add_argument('--fold-ab',action='store_true',help='Run paired A/B in one process/Plan/stream: A disables EarlyFold, B enables it, outputs under A/ and B/')
     p.add_argument('--routes',type=Path);p.add_argument('--accuracy-only',action='store_true')
     p.add_argument('--pmu',choices=['PipeUtilization','Memory','L2Cache'],help="One native PMU group on EP64 diagnostic replay only")
     p.add_argument("--stage-check",action="store_true",help="Compare completed replay scratch against an independent stage golden; use with --accuracy-only")
@@ -270,6 +282,8 @@ if __name__=='__main__':
     a=p.parse_args()
     if a.capacity is not None and not max(a.bs)<=a.capacity<=512:
         p.error("--capacity must cover every selected BS and be at most 512")
+    if a.fold_ab and int(os.environ.get('WORLD_SIZE',0))!=64:
+        p.error('--fold-ab requires EP64')
     if a.stage_check and (not a.accuracy_only or int(os.environ.get("WORLD_SIZE",0))!=64):
         p.error("--stage-check requires --accuracy-only and EP64")
     if a.pmu and (a.accuracy_only or int(os.environ['WORLD_SIZE'])!=64):

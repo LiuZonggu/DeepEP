@@ -36,7 +36,8 @@ namespace G64 {
     X(InputPlan) X(InputGrant) X(InputTailGrant) \
     X(InputTailRoCE) X(WaitInputTailRoCE) X(InputTailUDMA) X(WaitInputTailUDMA) \
     X(InputStream) X(FirstEarlySeal) X(FirstLateSeal) X(FC1FirstTile) X(InputCredit) X(ReturnCredit) X(InputNetDrain) X(LocalHeadGet) X(LocalTailGet) X(InputCreditPost) X(SendFoldPlan) X(PackAfterCredit) X(PutDrainUDMA) X(PutDrainRoCE) \
-    X(ProjectionJoin) X(ActHeadBlock) X(ActTailBlock) X(DownHeadBlock) X(DownTailBlock)
+    X(ProjectionJoin) X(ActHeadBlock) X(ActTailBlock) X(DownHeadBlock) X(DownTailBlock) \
+    X(FoldHost0) X(FoldHost1) X(FoldHost2) X(FoldHost3) X(FoldSplit) X(FoldFirstWrite) X(FoldLastWrite) X(FoldDrain)
 #define G64_STAGE_ENUM(s) s,
 enum class Stage : unsigned { G64_STAGE_LIST(G64_STAGE_ENUM) Count };
 #undef G64_STAGE_ENUM

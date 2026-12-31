@@ -47,6 +47,11 @@ struct Gateway {
             if(AscendC::GetSystemCycle()-t>60000000000ULL)trap();
         AscendC::DataSyncBarrier<MemDsbT::DDR>();
     }
+    // Non-blocking observation of a host's return commit; the caller issues the
+    // DDR visibility barrier once per newly observed host before reading rows.
+    __aicore__ bool returnCommitObserved(unsigned h,unsigned epoch) const {
+        return AscendC::ReadGmBypassDCache((__gm__ uint32_t*)(base+l.returnCommit(h)))==epoch;
+    }
     template<bool Traced>
     __aicore__ void acquireReturn(unsigned epoch,const StageTrace<Traced>& tr) const {
         if(v>=4 || v==c.rank/16)return;

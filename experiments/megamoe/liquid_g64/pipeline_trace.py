@@ -70,6 +70,14 @@ def describe(stage, rank, lane, selective=False, schedule=0):
         if sub==0 or not 0<=v<4:raise ValueError("Invalid credit lane")
         return ("等待对端允许复用输入缓冲" if stage=="InputCredit" else "等待对端允许复用输出缓冲"),"等待对端",{
             "peer_rank":v*16+rank%16,"transport":"RoCE","qp":1}
+    if stage.startswith("FoldHost"):
+        h=int(stage[-1]);peer=16*h+rank%16
+        return (f"Fold 等 host {h} 返回提交","等待对端",{
+            "peer_host":h,"peer_rank":peer,"transport":"本卡复制" if peer==rank else "RoCE","qp":0 if peer==rank else 1})
+    if stage in ("FoldSplit","FoldFirstWrite","FoldLastWrite","FoldDrain"):
+        label={"FoldSplit":"Fold 已齐/挂起分片","FoldFirstWrite":"Fold 首个就绪 token 写回",
+               "FoldLastWrite":"Fold 最后 token 写回","FoldDrain":"Fold 后最终 drain/quiet"}[stage]
+        return label,("等待本地队列" if stage=="FoldDrain" else "计算"),{}
     name=LABELS[stage]
     if stage in ("RoutedFC1","FC2","FC2Tail"):
         return name+(" · Cube" if sub==0 else " · W4 解码 / 供数"),"计算",{}
@@ -106,6 +114,7 @@ def write_trace(folder, names, stamps, clocks, *, bs, load, cycles_per_us, refer
     if schedule&8:skip.add("InputNetDrain")
     else:skip.update(("PutDrainUDMA","PutDrainRoCE","PackAfterCredit","InputCreditPost"))
     if not schedule&8:skip.add("SendFoldPlan")
+    skip.update(("FoldHost0","FoldHost1","FoldHost2","FoldHost3","FoldSplit","FoldFirstWrite","FoldLastWrite","FoldDrain"))
     skip.update(FLOW_SAMPLES) # optional samples on the first nonempty shard per lane/pass
     if schedule&2:skip.update(("WaitFC1","WaitActivation","SwiGLUQuant"))
     else:skip.add("ProjectionJoin")
@@ -140,6 +149,10 @@ def write_trace(folder, names, stamps, clocks, *, bs, load, cycles_per_us, refer
                     if data_bytes<0 or (not (direct or selective) and data_bytes==0):raise ValueError(f"Missing gateway byte count: rank {rank}, lane {lane}, {stage}")
                     extra["data_bytes"]=data_bytes  # sum of actual transfer descriptors; excludes commit
                 if stage=="FoldBF16" and schedule&8:extra["tokens_done"]=data_bytes>>16
+                if stage.startswith("FoldHost"):extra["epoch"]=int(data_bytes)
+                if stage=="FoldSplit":
+                    extra["early_tokens"]=int(data_bytes)>>16
+                    extra["total_tokens"]=int(data_bytes)&65535
                 events.append(dict(ph="X",pid=pid,tid=tid,name=label,cat=category,
                     ts=(start+offset-reference)/cycles_per_us,dur=(end-start)/cycles_per_us,
                     args=dict(stage=stage,rank=rank,group=group,engine=kind,
@@ -155,6 +168,39 @@ def write_trace(folder, names, stamps, clocks, *, bs, load, cycles_per_us, refer
     with (folder/"pipeline.json").open("w",encoding="utf-8") as f:
         json.dump(dict(traceEvents=events,displayTimeUnit="ns",otherData=info),f,ensure_ascii=False,separators=(",",":"))
     _overview(folder/"pipeline.svg",info,[e for e in events if e['ph']=='X' and e['pid']==slow+1])
+    fold_rows=[]
+    split_rows=[]
+    for rank,(offset,bound,entered,released,match) in enumerate(clocks.tolist()):
+        for lane in range(84):
+            group,sub=divmod(lane,3);v=2*group+sub-1
+            if sub==0:continue
+            for h in range(4):
+                stage=f"FoldHost{h}"
+                if stage not in names:continue
+                i=names.index(stage)
+                if not valid[rank,lane,i]:continue
+                start,end,data=map(int,stamps[rank,lane,i])
+                fold_rows.append(dict(rank=rank,aiv=v,peer_host=h,peer_rank=16*h+rank%16,
+                    epoch=data,poll_start_us=round((start+offset-reference)/cycles_per_us,3),
+                    observed_us=round((end+offset-reference)/cycles_per_us,3),
+                    wait_us=round((end-start)/cycles_per_us,3)))
+            if "FoldSplit" in names:
+                i=names.index("FoldSplit")
+                if valid[rank,lane,i]:
+                    start,end,data=map(int,stamps[rank,lane,i])
+                    early=data>>16;total=data&65535
+                    split_rows.append(dict(rank=rank,aiv=v,early_tokens=early,total_tokens=total,
+                        early_rows=early,suspended_rows=total-early,
+                        start_us=round((start+offset-reference)/cycles_per_us,3),
+                        end_us=round((end+offset-reference)/cycles_per_us,3)))
+    if fold_rows:
+        import csv
+        with (folder/"fold_observations.csv").open("w",newline="",encoding="utf-8") as f:
+            w=csv.DictWriter(f,fieldnames=list(fold_rows[0].keys()));w.writeheader();w.writerows(fold_rows)
+    if split_rows:
+        import csv
+        with (folder/"fold_split.csv").open("w",newline="",encoding="utf-8") as f:
+            w=csv.DictWriter(f,fieldnames=list(split_rows[0].keys()));w.writeheader();w.writerows(split_rows)
     return slow
 
 

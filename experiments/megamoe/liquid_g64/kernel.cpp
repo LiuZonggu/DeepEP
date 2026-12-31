@@ -367,6 +367,80 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void foldPlan(GM_ADDR wire,unsigne
     }
     Simt::ThreadFence();
 }
+// Fold exactly one token whose required hosts have all committed this epoch.
+template<bool Network>
+__simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void foldOne(GM_ADDR wire,unsigned stride,unsigned header,__gm__ int32_t* ids,
+    __gm__ bfloat16_t* y,Shape c,unsigned tok,unsigned hosts){
+    const unsigned t=Simt::GetThreadIdx<0>();
+    __ubuf__ unsigned entries[4];
+    __ubuf__ unsigned offsets[K], count[1];
+    __ubuf__ float scales[K];
+    if constexpr(Network){
+        if(t<4)entries[t]=(hosts&(1U<<t))?asc_ldcg((__gm__ uint32_t*)(wire+t*stride)+tok):0U;
+        Simt::ThreadBarrier();
+        if(t<64){
+            const unsigned h=t>>4,bit=t&15,mask=entries[h]&65535U;
+            if(mask&(1U<<bit)){
+                unsigned before=0;
+                #pragma unroll
+                for(unsigned i=0;i<4;++i)if(i<h)before+=Simt::Popc(entries[i]&65535U);
+                const unsigned rank=Simt::Popc(mask&((1U<<bit)-1U));
+                const unsigned off=h*stride+header+((entries[h]>>16)+rank)*(H+64);
+                offsets[before+rank]=off;
+                scales[before+rank]=asc_ldcg((__gm__ float*)(wire+off+H));
+            }
+        }
+        if(!t){
+            unsigned n=0;
+            #pragma unroll
+            for(unsigned h=0;h<4;++h)n+=Simt::Popc(entries[h]&65535U);
+            count[0]=n;
+        }
+        Simt::ThreadBarrier();
+    }else{
+        if(!t){
+            unsigned n=0,mask=0;
+            for(unsigned j=0;j<K;++j){
+                unsigned id=unsigned(asc_ldcg(ids+tok*K+j));if(id<c.world*P)mask|=1U<<(id/P);
+            }
+            while(mask){
+                unsigned rank=Simt::Popc((mask&-mask)-1U);mask&=mask-1;
+                unsigned off=rank*stride+tok*(H+64);
+                offsets[n]=off;scales[n++]=asc_ldcg((__gm__ float*)(wire+off+H));
+            }
+            count[0]=n;
+        }
+        Simt::ThreadBarrier();
+    }
+    float sum[H/T]={};
+    for(unsigned j=0;j<count[0];++j){
+        auto* row=(__gm__ uint8_t*)(wire+offsets[j]);const float sf=scales[j];
+        const uint4 raw=asc_ldcg((__gm__ uint4*)(row+t*(H/T)));
+        const uint32_t words[4]={raw.x,raw.y,raw.z,raw.w};
+        #pragma unroll
+        for(unsigned w=0;w<4;++w){
+            #pragma unroll
+            for(unsigned b=0;b<4;++b){
+                const unsigned k=w*4+b;
+                const int8_t v=int8_t((words[w]>>(8*b))&0xFFU);
+                sum[k]+=product(float(v),sf);
+            }
+        }
+    }
+    uint32_t packed[H/T/2];
+    #pragma unroll
+    for(unsigned k=0;k<H/T/2;++k){
+        const uint32_t lo=uint32_t(__bfloat16_as_ushort(
+            Simt::Cast<bfloat16_t,float,RoundMode::CAST_RINT>(sum[2*k])));
+        const uint32_t hi=uint32_t(__bfloat16_as_ushort(
+            Simt::Cast<bfloat16_t,float,RoundMode::CAST_RINT>(sum[2*k+1])));
+        packed[k]=lo|(hi<<16);
+    }
+    auto* dst=(__gm__ uint4*)(y+tok*H+t*(H/T));
+    dst[0]=make_uint4(packed[0],packed[1],packed[2],packed[3]);
+    dst[1]=make_uint4(packed[4],packed[5],packed[6],packed[7]);
+    Simt::ThreadFence();
+}
 #endif
 #ifdef __DAV_C310_VEC__
 template<bool Traced>
@@ -642,22 +716,87 @@ __mix__(1,2) __global__ __aicore__ void mega_moe_g64(GM_ADDR peersAddr,GM_ADDR t
         gw.exchange(3,epoch,trace);
     }else rankBarrier(peers,c,v);
     auto* localIds=(__gm__ int32_t*)tmp+c.rank*c.bs*K;
+    const bool deferredFold=Network && (c.schedule&DeferredPut);
+    const bool tokenFold=deferredFold && (c.schedule&EarlyFold);
     unsigned hosts=15;
-    if constexpr(Network)if(c.schedule&DeferredPut)hosts=gw.foldHosts(localIds,epoch,trace);
+    if constexpr(Network)if(deferredFold && !tokenFold)hosts=gw.foldHosts(localIds,epoch,trace);
     trace.begin(Stage::FoldBF16);
     auto* returns=wire+(Network?gw.l.returns:l.returns);
     const unsigned stride=Network?gw.l.packedStride:c.capacity*(H+64);
-    if constexpr(Chunks==1){
-        // The old small-BS Fold distributes columns over all rows. The deferred reader
-        // uses the row-strided Fold so its read set exactly matches its acquired hosts.
-        if(Network && (c.schedule&DeferredPut))
-            Simt::VF_CALL<foldPlan<Network>>(Simt::Dim3{T},returns,stride,gw.l.header,localIds,(__gm__ bfloat16_t*)y,c,v,hosts);
-        else Simt::VF_CALL<fold<Network>>(Simt::Dim3{T},returns,stride,gw.l.header,localIds,(__gm__ bfloat16_t*)y,c,v);
-    }else Simt::VF_CALL<foldPlan<Network>>(Simt::Dim3{T},returns,stride,gw.l.header,localIds,(__gm__ bfloat16_t*)y,c,v,hosts);
+    if constexpr(Network){
+        if(tokenFold){
+            // Per-token ready Fold: a token may start as soon as every host in its
+            // own 4-bit mask has published this epoch's return commit.
+            constexpr unsigned maxFoldTokens=(512+2*28-1)/(2*28);
+            unsigned need[maxFoldTokens],tokOf[maxFoldTokens],nt=0,unionMask=0;
+            trace.begin(Stage::SendFoldPlan);
+            for(unsigned t=v;t<c.bs;t+=workers){
+                unsigned mask=0;
+                for(unsigned k=0;k<K;++k){
+                    unsigned id=unsigned(ReadGmBypassDCache(localIds+t*K+k));
+                    if(id<c.world*P)mask|=1U<<(id/(16*P));
+                }
+                need[nt]=mask;tokOf[nt]=t;nt++;unionMask|=mask;
+            }
+            trace.end(Stage::SendFoldPlan);
+            if(nt){
+                unsigned acquired=0,polled=0,pending=(1U<<nt)-1U,early=0,pollCursor=0;
+                bool firstWrite=true;
+                const auto foldStart=GetSystemCycle();
+                while(pending){
+                    if(GetSystemCycle()-foldStart>60000000000ULL)trap();
+                    bool newly=false;
+                    unsigned h=4;
+                    for(unsigned step=0;step<4;++step){
+                        const unsigned cand=(pollCursor+step)&3U;
+                        if((unionMask&(1U<<cand)) && !(acquired&(1U<<cand))){h=cand;break;}
+                    }
+                    if(h<4){
+                        pollCursor=(h+1U)&3U;
+                        const Stage hs=static_cast<Stage>(unsigned(Stage::FoldHost0)+h);
+                        if(!(polled&(1U<<h))){polled|=1U<<h;trace.begin(hs);}
+                        if(gw.returnCommitObserved(h,epoch)){
+                            trace.end(hs);trace.bytes(hs,epoch);
+                            acquired|=1U<<h;newly=true;
+                        }
+                    }
+                    if(newly)DataSyncBarrier<MemDsbT::DDR>();
+                    unsigned ready=0;
+                    for(unsigned k=0;k<nt;++k)if((pending&(1U<<k)) && !(need[k]&~acquired))ready|=1U<<k;
+                    if(!ready)continue;
+                    const bool last=(pending&~ready)==0;
+                    if(firstWrite)trace.begin(Stage::FoldFirstWrite);
+                    if(last)trace.begin(Stage::FoldLastWrite);
+                    for(unsigned k=0;k<nt;++k)if(ready&(1U<<k)){
+                        Simt::VF_CALL<foldOne<Network>>(Simt::Dim3{T},returns,stride,gw.l.header,localIds,(__gm__ bfloat16_t*)y,c,tokOf[k],need[k]);
+                        if(acquired!=unionMask)early++;
+                    }
+                    if(firstWrite){trace.end(Stage::FoldFirstWrite);firstWrite=false;}
+                    if(last)trace.end(Stage::FoldLastWrite);
+                    pending&=~ready;
+                }
+                trace.begin(Stage::FoldSplit);
+                trace.bytes(Stage::FoldSplit,(early<<16)|nt);
+                trace.end(Stage::FoldSplit);
+            }
+        }else if constexpr(Chunks==1){
+            // The old small-BS Fold distributes columns over all rows. The deferred reader
+            // uses the row-strided Fold so its read set exactly matches its acquired hosts.
+            if(deferredFold)
+                Simt::VF_CALL<foldPlan<Network>>(Simt::Dim3{T},returns,stride,gw.l.header,localIds,(__gm__ bfloat16_t*)y,c,v,hosts);
+            else Simt::VF_CALL<fold<Network>>(Simt::Dim3{T},returns,stride,gw.l.header,localIds,(__gm__ bfloat16_t*)y,c,v);
+        }else Simt::VF_CALL<foldPlan<Network>>(Simt::Dim3{T},returns,stride,gw.l.header,localIds,(__gm__ bfloat16_t*)y,c,v,hosts);
+    }else{
+        if constexpr(Chunks==1)
+            Simt::VF_CALL<fold<Network>>(Simt::Dim3{T},returns,stride,gw.l.header,localIds,(__gm__ bfloat16_t*)y,c,v);
+        else Simt::VF_CALL<foldPlan<Network>>(Simt::Dim3{T},returns,stride,gw.l.header,localIds,(__gm__ bfloat16_t*)y,c,v,15U);
+    }
     trace.end(Stage::FoldBF16);
     if constexpr(Network)if(c.schedule&DeferredPut){
         trace.bytes(Stage::FoldBF16,((c.bs+workers-1-v)/workers)<<16);
+        trace.begin(Stage::FoldDrain);
         gw.acquireReturn(epoch,trace);input.finishReads(epoch,trace);gw.finishPuts(trace);SyncAll<true>();
+        trace.end(Stage::FoldDrain);
     }
 #endif
 #endif

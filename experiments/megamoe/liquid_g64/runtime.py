@@ -77,6 +77,7 @@ class Plan:
         if self.world==64 and os.getenv("G64_DEFER_SEND","1")=="1":self.schedule|=8
         if self.world==16:self.schedule&=2
         if os.getenv("G64_NO_FLOW_MATH","0")=="1": self.schedule&=~2
+        if os.getenv("G64_EARLY_FOLD","0")=="1": self.schedule|=32
         if self.schedule&1 and self.input_mode!=4:raise ValueError("Network pipelining requires G64_INPUT_MODE=overlap")
         chunk_env=os.getenv("G64_CHUNKS","0").strip()
         self.chunks=int(chunk_env) if chunk_env else 0
@@ -133,7 +134,7 @@ class Plan:
         shape.chunks=getattr(self,"chunks",0)
         return shape
 
-    def prepare(self,x,scale,ids,probs,w1,w2,smooth,y,stamps=None):
+    def prepare(self,x,scale,ids,probs,w1,w2,smooth,y,stamps=None,schedule=None):
         bs=x.size(0)
         if not 1<=bs<=self.capacity:
             raise ValueError("Invalid batch size")
@@ -158,7 +159,7 @@ class Plan:
         shape.weights=mode1|(mode2<<2)
         shape.direct_return=self.direct_return
         shape.input_mode=self.input_mode
-        shape.schedule=self.schedule
+        shape.schedule=self.schedule if schedule is None else schedule
         if stamps is not None:
             if self.world!=64:raise ValueError("Gateway pipeline tracing requires EP64")
             self.lib.g64_trace_stages.restype=C.c_char_p
