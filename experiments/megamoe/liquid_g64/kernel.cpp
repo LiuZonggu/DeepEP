@@ -3,6 +3,8 @@
 #include "stage_trace.hpp"
 #include <simt_api/device_functions.h>
 #include <simt_api/device_sync_functions.h>
+#include <simt_api/asc_bf16.h>
+#include <simt_api/vector_functions.h>
 
 namespace G64 {
 using namespace AscendC;
@@ -183,9 +185,14 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void combineHits(__gm__ uint64_t* 
             const float sf=Simt::WarpShflSync(localScale,slot),w=Simt::WarpShflSync(localWeight,slot);
             if(lane==slot)key=~0U;
             #pragma unroll
-            for(unsigned j=0;j<cols;++j){
-                const unsigned col=j*T+t;
-                vals[j]+=product(bf((float(asc_ldcg(dots+uint64_t(row)*H+col))*channel[expert*H+col])*sf),w);
+            for(unsigned cc=0;cc<4;++cc){
+                const unsigned col=cc*(H/4)+t*4;
+                const int4 dv=asc_ldcg((__gm__ int4*)(dots+uint64_t(row)*H+col));
+                const float4 cv=*(__gm__ float4*)(channel+expert*H+col);
+                vals[cc*4+0]+=product(bf((float(dv.x)*cv.x)*sf),w);
+                vals[cc*4+1]+=product(bf((float(dv.y)*cv.y)*sf),w);
+                vals[cc*4+2]+=product(bf((float(dv.z)*cv.z)*sf),w);
+                vals[cc*4+3]+=product(bf((float(dv.w)*cv.w)*sf),w);
             }
         }
         float peak=0.f;
@@ -200,7 +207,14 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void combineHits(__gm__ uint64_t* 
         if(t==0)*(__gm__ float*)(dst+H)=scale;
         const float d=Simt::Max(scale,1.e-30f);
         #pragma unroll
-        for(unsigned j=0;j<cols;++j)dst[j*T+t]=q8(quotient(vals[j],d));
+        for(unsigned cc=0;cc<4;++cc){
+            const unsigned col=cc*(H/4)+t*4;
+            const uint32_t p0=uint32_t(uint8_t(q8(quotient(vals[cc*4+0],d))));
+            const uint32_t p1=uint32_t(uint8_t(q8(quotient(vals[cc*4+1],d))));
+            const uint32_t p2=uint32_t(uint8_t(q8(quotient(vals[cc*4+2],d))));
+            const uint32_t p3=uint32_t(uint8_t(q8(quotient(vals[cc*4+3],d))));
+            *(__gm__ uint32_t*)(dst+col)=p0|(p1<<8)|(p2<<16)|(p3<<24);
+        }
     }
     Simt::ThreadFence();
 }
@@ -278,23 +292,37 @@ template<bool Network>
 __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void foldPlan(GM_ADDR wire,unsigned stride,unsigned header,__gm__ int32_t* ids,
     __gm__ bfloat16_t* y,Shape c,unsigned v,unsigned hosts){
     const unsigned t=Simt::GetThreadIdx<0>();
+    __ubuf__ unsigned entries[4];
     __ubuf__ unsigned offsets[K], count[1];
     __ubuf__ float scales[K];
     for(unsigned tok=v;tok<c.bs;tok+=2*c.cores){
-        if(!t){
-            unsigned n=0;
-            if constexpr(Network){
-                for(unsigned h=0;h<4;++h){
-                    if(!(hosts&(1U<<h)))continue;
-                    const unsigned entry=asc_ldcg((__gm__ uint32_t*)(wire+h*stride)+tok);
-                    unsigned off=h*stride+header+(entry>>16)*(H+64);
-                    // The gateway has already packed these ranks in increasing order.
-                    for(unsigned mask=entry&65535;mask;mask&=mask-1,off+=H+64){
-                        offsets[n]=off;scales[n++]=asc_ldcg((__gm__ float*)(wire+off+H));
-                    }
+        if constexpr(Network){
+            // Lanes 0..3 load the four host directory entries in parallel.
+            if(t<4)entries[t]=(hosts&(1U<<t))?asc_ldcg((__gm__ uint32_t*)(wire+t*stride)+tok):0U;
+            Simt::ThreadBarrier();
+            // 64 lanes map to (host, rank bit) and resolve offset/scale in parallel.
+            if(t<64){
+                const unsigned h=t>>4,bit=t&15,mask=entries[h]&65535U;
+                if(mask&(1U<<bit)){
+                    unsigned before=0;
+                    #pragma unroll
+                    for(unsigned i=0;i<4;++i)if(i<h)before+=Simt::Popc(entries[i]&65535U);
+                    const unsigned rank=Simt::Popc(mask&((1U<<bit)-1U));
+                    const unsigned off=h*stride+header+((entries[h]>>16)+rank)*(H+64);
+                    offsets[before+rank]=off;
+                    scales[before+rank]=asc_ldcg((__gm__ float*)(wire+off+H));
                 }
-            }else{
-                unsigned mask=0;
+            }
+            if(!t){
+                unsigned n=0;
+                #pragma unroll
+                for(unsigned h=0;h<4;++h)n+=Simt::Popc(entries[h]&65535U);
+                count[0]=n;
+            }
+            Simt::ThreadBarrier();
+        }else{
+            if(!t){
+                unsigned n=0,mask=0;
                 for(unsigned j=0;j<K;++j){
                     unsigned id=unsigned(asc_ldcg(ids+tok*K+j));if(id<c.world*P)mask|=1U<<(id/P);
                 }
@@ -303,18 +331,38 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void foldPlan(GM_ADDR wire,unsigne
                     unsigned off=rank*stride+tok*(H+64);
                     offsets[n]=off;scales[n++]=asc_ldcg((__gm__ float*)(wire+off+H));
                 }
+                count[0]=n;
             }
-            count[0]=n;
+            Simt::ThreadBarrier();
         }
-        Simt::ThreadBarrier();
+        // Each thread owns 16 contiguous output columns (32 bytes of BF16).
         float sum[H/T]={};
         for(unsigned j=0;j<count[0];++j){
-            auto* row=(__gm__ int8_t*)(wire+offsets[j]);float sf=scales[j];
+            auto* row=(__gm__ uint8_t*)(wire+offsets[j]);const float sf=scales[j];
+            const uint4 raw=asc_ldcg((__gm__ uint4*)(row+t*(H/T)));
+            const uint32_t words[4]={raw.x,raw.y,raw.z,raw.w};
             #pragma unroll
-            for(unsigned k=0;k<H/T;++k)sum[k]+=product(float(asc_ldcg(row+k*T+t)),sf);
+            for(unsigned w=0;w<4;++w){
+                #pragma unroll
+                for(unsigned b=0;b<4;++b){
+                    const unsigned k=w*4+b;
+                    const int8_t v=int8_t((words[w]>>(8*b))&0xFFU);
+                    sum[k]+=product(float(v),sf);
+                }
+            }
         }
+        uint32_t packed[H/T/2];
         #pragma unroll
-        for(unsigned k=0;k<H/T;++k)y[tok*H+k*T+t]=Simt::Cast<bfloat16_t,float,RoundMode::CAST_RINT>(sum[k]);
+        for(unsigned k=0;k<H/T/2;++k){
+            const uint32_t lo=uint32_t(__bfloat16_as_ushort(
+                Simt::Cast<bfloat16_t,float,RoundMode::CAST_RINT>(sum[2*k])));
+            const uint32_t hi=uint32_t(__bfloat16_as_ushort(
+                Simt::Cast<bfloat16_t,float,RoundMode::CAST_RINT>(sum[2*k+1])));
+            packed[k]=lo|(hi<<16);
+        }
+        auto* dst=(__gm__ uint4*)(y+tok*H+t*(H/T));
+        dst[0]=make_uint4(packed[0],packed[1],packed[2],packed[3]);
+        dst[1]=make_uint4(packed[4],packed[5],packed[6],packed[7]);
         Simt::ThreadBarrier(); // Previous token's readers must finish before reusing the plan.
     }
     Simt::ThreadFence();

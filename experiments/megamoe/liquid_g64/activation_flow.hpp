@@ -21,15 +21,39 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(T) inline void activation(__gm__ int32_t* do
     unsigned tid=Simt::GetThreadIdx<0>(),lane=tid%32;
     for(unsigned r=v+(tid/32)*workers;r<nr;r+=workers*8){
         unsigned e=asc_ldcg(pairs+2*r+1); float vals[I/32],peak=0.f;
-        for(unsigned j=0;j<I/32;++j){unsigned i=32*j+lane;
-            float gate=bf((float(asc_ldcg(dots+r*DotStride+i))*channel[e*2*I+i])*xs[r]);
-            float up=bf((float(asc_ldcg(dots+r*DotStride+I+i))*channel[e*2*I+I+i])*xs[r]);
-            vals[j]=bf((gate*(1.f/(1.f+Simt::Exp(-gate))))*up)*smooth[e*I+i];
-            peak=Simt::Max(peak,Simt::Abs(vals[j]));
+        const float xr=xs[r];
+        #pragma unroll
+        for(unsigned jj=0;jj<I/128;++jj){
+            const unsigned i=jj*128+lane*4;
+            const int4 dg=asc_ldcg((__gm__ int4*)(dots+r*DotStride+i));
+            const int4 du=asc_ldcg((__gm__ int4*)(dots+r*DotStride+I+i));
+            const float4 cg=*(__gm__ float4*)(channel+e*2*I+i);
+            const float4 cu=*(__gm__ float4*)(channel+e*2*I+I+i);
+            const float4 sm=*(__gm__ float4*)(smooth+e*I+i);
+            const int32_t dv[8]={dg.x,dg.y,dg.z,dg.w,du.x,du.y,du.z,du.w};
+            const float cv[8]={cg.x,cg.y,cg.z,cg.w,cu.x,cu.y,cu.z,cu.w};
+            const float sv[4]={sm.x,sm.y,sm.z,sm.w};
+            #pragma unroll
+            for(unsigned q=0;q<4;++q){
+                const float gate=bf((float(dv[q])*cv[q])*xr);
+                const float up=bf((float(dv[4+q])*cv[4+q])*xr);
+                const float v0=bf((gate*(1.f/(1.f+Simt::Exp(-gate))))*up)*sv[q];
+                vals[jj*4+q]=v0;
+                peak=Simt::Max(peak,Simt::Abs(v0));
+            }
         }
         peak=Simt::WarpReduceMaxSync(peak); float scale=quotient(peak,127.f);
         if(!lane) ys[r]=scale;
-        for(unsigned j=0;j<I/32;++j)out[r*I+32*j+lane]=q8(vals[j]*(scale>1.e-32f?quotient(127.f,peak):0.f));
+        const float factor=scale>1.e-32f?quotient(127.f,peak):0.f;
+        #pragma unroll
+        for(unsigned jj=0;jj<I/128;++jj){
+            const unsigned i=jj*128+lane*4;
+            const uint32_t p0=uint32_t(uint8_t(q8(vals[jj*4+0]*factor)));
+            const uint32_t p1=uint32_t(uint8_t(q8(vals[jj*4+1]*factor)));
+            const uint32_t p2=uint32_t(uint8_t(q8(vals[jj*4+2]*factor)));
+            const uint32_t p3=uint32_t(uint8_t(q8(vals[jj*4+3]*factor)));
+            *(__gm__ uint32_t*)(out+r*I+i)=p0|(p1<<8)|(p2<<16)|(p3<<24);
+        }
     }
     Simt::ThreadFence();
 }
